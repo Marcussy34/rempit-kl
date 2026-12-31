@@ -1,3 +1,6 @@
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { gunzipSync } from 'node:zlib';
 import { describe, expect, it, vi } from 'vitest';
 import * as THREE from 'three';
 import { EventBus } from '../src/core/events.ts';
@@ -16,7 +19,7 @@ import {
   loadSave,
   persistSave,
 } from '../src/game/save.ts';
-import { createWorld } from '../src/world/world.ts';
+import { createWorld, PARK_Y, ROAD_Y, SIDEWALK_Y } from '../src/world/world.ts';
 
 function makeTestCity(): CityData {
   return {
@@ -509,18 +512,22 @@ describe('on-foot exploration, dismount/recall safety, and mamak stalls (Review 
     bike.place(0, -3.5, Math.PI * 0.5, 0);
     expect(foot.dismount()).toBe(true);
 
-    // Move player ~126 m away onto grass near the south-east building wall.
+    // Move player ~126 m away near the south-east building wall (wall push moves them to the kerb).
     foot.state.x = 126;
     foot.state.z = 8.5;
     foot.state.y = 0;
 
-    // Confirm input works without throwing during on-foot movement.
+    // Confirm input works without throwing and verify road, park, and sidewalk datums.
     input.setTouch({ throttle: 0, steer: 0 });
     foot.update(0.016);
+    expect(world.groundY(20, 12, 0)).toBeCloseTo(SIDEWALK_Y, 4);
+    expect(world.groundY(125, 50, 0)).toBeCloseTo(PARK_Y, 4);
+    expect(world.groundY(0, 0, 0)).toBe(ROAD_Y);
 
     expect(foot.recallBike()).toBe(true);
     const hit: PushHit = { nx: 0, nz: 0, depth: 0, kind: 'building' };
     expect(world.pushOut(bike.state.x, bike.state.z, bike.state.y, 0.45, hit)).toBe(false);
+    expect(bike.state.y).toBe(ROAD_Y);
     expect(bike.state.speed).toBe(0);
     expect(bike.state.kmh).toBe(0);
     expect(Math.hypot(bike.state.x - foot.state.x, bike.state.z - foot.state.z)).toBeLessThanOrEqual(35);
@@ -540,6 +547,7 @@ describe('on-foot exploration, dismount/recall safety, and mamak stalls (Review 
     foot.state.x = 20;
     foot.state.z = 12;
     foot.update(0.016);
+    expect(foot.state.y).toBeCloseTo(SIDEWALK_Y, 4);
 
     expect(foot.interact()).toBe(true);
     expect(foot.state.boostTimer).toBeGreaterThan(0);
@@ -689,6 +697,108 @@ describe('on-foot exploration, dismount/recall safety, and mamak stalls (Review 
     expect(foot.recallBike()).toBe(true);
     expect(Math.abs(bike.state.z - 120)).toBeLessThan(6);
     expect(world.pushOut(bike.state.x, bike.state.z, bike.state.y, 0.45, hit)).toBe(false);
+  });
+
+  it('aligns hub rings and [E] proximity to the counter-front of oriented mamak/tapau hubs', () => {
+    const city = makeTestCity();
+    city.hubs = [
+      {
+        id: 'mamak_bb',
+        kind: 'mamak',
+        name: 'Mamak Simpang Bintang',
+        x: 20,
+        z: 18,
+        y: 0,
+        heading: 1.46,
+        district: 'bukit_bintang',
+      },
+      {
+        id: 'tapau_alor',
+        kind: 'tapau',
+        name: 'Jalan Alor Wok Stall',
+        x: -60,
+        z: 18,
+        y: 0,
+        heading: 0.67,
+        district: 'jalan_alor',
+      },
+    ];
+    const world = createWorld(city);
+    const events = new EventBus();
+    const input = createInput();
+    const bike = createBike({ world, events, input, quality: QUALITY.low });
+    const scene = new THREE.Scene();
+    const foot = createFoot({ world, events, input, bike, scene });
+
+    const rings = scene.getObjectByName('kl_hub_rings') as THREE.InstancedMesh | undefined;
+    expect(rings).toBeInstanceOf(THREE.InstancedMesh);
+
+    const m4 = new THREE.Matrix4();
+    const pos = new THREE.Vector3();
+    for (let i = 0; i < city.hubs.length; i++) {
+      const h = city.hubs[i];
+      const heading = h.heading ?? 0;
+      const expectedX = h.x + Math.sin(heading) * 1.9;
+      const expectedZ = h.z + Math.cos(heading) * 1.9;
+      rings!.getMatrixAt(i, m4);
+      pos.setFromMatrixPosition(m4);
+      expect(pos.x).toBeCloseTo(expectedX, 4);
+      expect(pos.z).toBeCloseTo(expectedZ, 4);
+
+      // Stand at the counter-front ring and verify [E] proximity and interaction succeed.
+      bike.place(expectedX, expectedZ, 0, 0);
+      foot.update(0.016);
+      expect(foot.state.nearHub?.id).toBe(h.id);
+      expect(foot.interact()).toBe(true);
+    }
+
+    foot.dispose();
+  });
+
+  it('keeps all 6 compiled KL mamak/tapau stalls and counter-front rings aligned within HUB_RANGE_M', () => {
+    const cityBin = readFileSync(resolve(process.cwd(), 'public/world/city.bin'));
+    const city = JSON.parse(gunzipSync(cityBin).toString('utf8')) as CityData;
+    const world = createWorld(city);
+    const events = new EventBus();
+    const input = createInput();
+    const bike = createBike({ world, events, input, quality: QUALITY.low });
+    const scene = new THREE.Scene();
+    const foot = createFoot({ world, events, input, bike, scene });
+
+    const rings = scene.getObjectByName('kl_hub_rings') as THREE.InstancedMesh | undefined;
+    expect(rings).toBeInstanceOf(THREE.InstancedMesh);
+
+    const expectedIds = [
+      'mamak_bb',
+      'mamak_kgbaru',
+      'mamak_klcc',
+      'mamak_petaling',
+      'tapau_alor',
+      'tapau_changkat',
+    ];
+    const m4 = new THREE.Matrix4();
+    const pos = new THREE.Vector3();
+
+    for (const id of expectedIds) {
+      const idx = city.hubs.findIndex((h) => h.id === id);
+      expect(idx).toBeGreaterThanOrEqual(0);
+      const hub = city.hubs[idx];
+      expect(typeof hub.heading).toBe('number');
+      expect(Number.isFinite(hub.heading)).toBe(true);
+
+      rings!.getMatrixAt(idx, m4);
+      pos.setFromMatrixPosition(m4);
+      const distStallToRing = Math.hypot(pos.x - hub.x, pos.z - hub.z);
+      expect(distStallToRing).toBeLessThanOrEqual(2.5);
+      expect(world.surface(pos.x, pos.z, 0)).not.toBe('road');
+
+      // Standing at the counter-front ring must resolve this exact hub for [E] interaction.
+      bike.place(pos.x, pos.z, 0, 0);
+      foot.update(0.016);
+      expect(foot.state.nearHub?.id).toBe(id);
+    }
+
+    foot.dispose();
   });
 });
 

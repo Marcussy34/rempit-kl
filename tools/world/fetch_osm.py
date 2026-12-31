@@ -20,13 +20,14 @@ CACHE_PATH = ROOT / ".cache" / "osm" / "kl_raw.json"
 
 OVERPASS_ENDPOINTS: list[str] = [
     "https://overpass-api.de/api/interpreter",
+    "https://overpass.private.coffee/api/interpreter",
     "https://overpass.kumi.systems/api/interpreter",
     "https://lz4.overpass-api.de/api/interpreter",
 ]
 
 
 def build_overpass_query(bounds: dict[str, float]) -> str:
-    """Build Overpass QL query fetching roads, monorail, buildings, water, parks, and signals."""
+    """Build Overpass QL query fetching 1:1 KL streets, parts, plazas, transit, trees, and shops."""
     s = bounds["minLat"]
     w = bounds["minLon"]
     n = bounds["maxLat"]
@@ -35,9 +36,13 @@ def build_overpass_query(bounds: dict[str, float]) -> str:
         "[out:json][timeout:180];\n"
         "(\n"
         f'  way["highway"]({s},{w},{n},{e});\n'
+        f'  way["highway"~"pedestrian|footway"]["area"="yes"]({s},{w},{n},{e});\n'
+        f'  way["place"="square"]({s},{w},{n},{e});\n'
         f'  way["railway"="monorail"]({s},{w},{n},{e});\n'
         f'  way["building"]({s},{w},{n},{e});\n'
         f'  relation["building"]({s},{w},{n},{e});\n'
+        f'  way["building:part"]({s},{w},{n},{e});\n'
+        f'  relation["building:part"]({s},{w},{n},{e});\n'
         f'  way["natural"="water"]({s},{w},{n},{e});\n'
         f'  relation["natural"="water"]({s},{w},{n},{e});\n'
         f'  way["waterway"~"river|riverbank|canal"]({s},{w},{n},{e});\n'
@@ -46,6 +51,11 @@ def build_overpass_query(bounds: dict[str, float]) -> str:
         f'  relation["leisure"~"park|garden"]({s},{w},{n},{e});\n'
         f'  way["landuse"~"grass|forest|recreation_ground"]({s},{w},{n},{e});\n'
         f'  node["highway"="traffic_signals"]({s},{w},{n},{e});\n'
+        f'  node["highway"="bus_stop"]({s},{w},{n},{e});\n'
+        f'  node["railway"~"station|stop"]({s},{w},{n},{e});\n'
+        f'  node["natural"="tree"]({s},{w},{n},{e});\n'
+        f'  node["shop"]({s},{w},{n},{e});\n'
+        f'  node["amenity"~"restaurant|cafe|fast_food|clinic|pharmacy|bank"]({s},{w},{n},{e});\n'
         ");\n"
         "(._;>>;);\n"
         "out body;\n"
@@ -86,11 +96,13 @@ def fetch_osm(force: bool = False, timeout_s: int = 180) -> dict[str, Any]:
                 resp.raise_for_status()
                 payload = resp.json()
                 elements = payload.get("elements")
-                if not isinstance(elements, list) or len(elements) < 500:
+                if not isinstance(elements, list) or len(elements) < 1000:
                     raise RuntimeError(f"Unexpected Overpass payload size: {len(elements or [])}")
 
                 CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
-                CACHE_PATH.write_text(json.dumps(payload), encoding="utf-8")
+                tmp_path = CACHE_PATH.with_suffix(".json.tmp")
+                tmp_path.write_text(json.dumps(payload), encoding="utf-8")
+                tmp_path.replace(CACHE_PATH)
                 size_mb = CACHE_PATH.stat().st_size / (1024 * 1024)
                 print(
                     f"Saved {len(elements)} OSM elements to {CACHE_PATH} ({size_mb:.2f} MB)",

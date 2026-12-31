@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import { CHUNK_SIZE } from '../core/shared.ts';
-import type { ChunkData, CityData, QualityConfig, Vec3, WorldApi } from '../core/types.ts';
-import { buildDistrictBuildings, createBuildingMaterials } from './buildings.ts';
+import type { BuildingFootprint, ChunkData, CityData, LandmarkAnchor, QualityConfig, Vec3, WorldApi } from '../core/types.ts';
+import { buildDistrictBuildings, createBuildingMaterials, shouldSuppressBuilding } from './buildings.ts';
 import type { ChunkBuildError, ChunkBuildRequest, ChunkBuildResult, MeshBuffers } from './chunk.worker.ts';
 import { createFlora, type FloraSystem } from './flora.ts';
 import { applyGroundScans, createChunkMaterials, type ChunkMaterials } from './ground.ts';
@@ -25,10 +25,22 @@ export interface FullWorldHandle {
 export interface ChunkHooks {
   /** If true, the worker omits placeholder building shells so hooks can render rich buildings. */
   replaceBuildings?: boolean;
+  /** Optional filter selecting which chunk buildings register ground-level 2D colliders. */
+  filterColliderBuildings?: (buildings: BuildingFootprint[]) => BuildingFootprint[];
   /** Called on the main thread when a chunk mounts into the scene. */
   onChunkData?: (chunk: ChunkData, group: THREE.Group) => void;
   /** Called when a chunk is unloaded or disposed. */
   onChunkRemove?: (key: string) => void;
+}
+
+// Keeps 1:1 ground-level buildings (including all heroTag malls) while skipping elevated minH skybridges and suppressed legacy boxes.
+export function filterChunkColliderBuildings(
+  buildings: BuildingFootprint[],
+  landmarks?: LandmarkAnchor[],
+): BuildingFootprint[] {
+  return buildings.filter(
+    (b) => (b.minH ?? 0) < 3.0 && !shouldSuppressBuilding(b, landmarks),
+  );
 }
 
 export interface WorldStream {
@@ -54,6 +66,7 @@ interface MountedChunk {
   cz: number;
   group: THREE.Group;
   ownedMeshes: THREE.Mesh[];
+  shadowMeshes: THREE.Mesh[];
 }
 
 function parseChunkKey(key: string): [number, number] {
@@ -150,7 +163,14 @@ export function createStream(
   }
 
   function isWithinRadius(cx: number, cz: number, pcx: number, pcz: number, r: number): boolean {
-    return Math.max(Math.abs(cx - pcx), Math.abs(cz - pcz)) <= r;
+    const dx = cx - pcx;
+    const dz = cz - pcz;
+    const pad = quality.tier === 'low' ? -0.15 : 0.35;
+    return dx * dx + dz * dz <= (r + pad) * (r + pad);
+  }
+
+  function isWithinShadowRadius(cx: number, cz: number, pcx: number, pcz: number): boolean {
+    return Math.max(Math.abs(cx - pcx), Math.abs(cz - pcz)) <= 1;
   }
 
   function pumpWorkers(): void {
@@ -216,18 +236,36 @@ export function createStream(
       ownedMeshes.push(waterMesh);
     }
 
+    const colliderBuildings = hooks?.filterColliderBuildings
+      ? hooks.filterColliderBuildings(chunk.buildings)
+      : filterChunkColliderBuildings(chunk.buildings);
+
     world.registerChunkColliders(
       key,
-      chunk.buildings,
+      colliderBuildings,
       chunk.water,
       chunk.parks.map((p) => p.pts),
     );
 
     hooks?.onChunkData?.(chunk, group);
 
+    // Collect shadow-casting building meshes so only chunks near the directional shadow frustum cast shadows.
+    const shadowMeshes: THREE.Mesh[] = [];
+    if (quality.shadows && quality.tier !== 'low') {
+      group.traverse((obj) => {
+        if (obj instanceof THREE.Mesh && obj.castShadow) {
+          shadowMeshes.push(obj);
+        }
+      });
+    }
+    const nearShadow = isWithinShadowRadius(chunk.cx, chunk.cz, lastPlayerCx, lastPlayerCz);
+    for (const sm of shadowMeshes) {
+      sm.castShadow = nearShadow;
+    }
+
     group.visible = isWithinRadius(chunk.cx, chunk.cz, lastPlayerCx, lastPlayerCz, quality.chunkRadius);
     rootGroup.add(group);
-    mounted.set(key, { key, cx: chunk.cx, cz: chunk.cz, group, ownedMeshes });
+    mounted.set(key, { key, cx: chunk.cx, cz: chunk.cz, group, ownedMeshes, shadowMeshes });
 
     priorityRemaining.delete(key);
     finishedKeys.add(key);
@@ -361,7 +399,14 @@ export function createStream(
     }
 
     for (const entry of mounted.values()) {
-      entry.group.visible = isWithinRadius(entry.cx, entry.cz, pcx, pcz, quality.chunkRadius);
+      const visible = isWithinRadius(entry.cx, entry.cz, pcx, pcz, quality.chunkRadius);
+      entry.group.visible = visible;
+      if (entry.shadowMeshes.length > 0) {
+        const nearShadow = visible && isWithinShadowRadius(entry.cx, entry.cz, pcx, pcz);
+        for (const sm of entry.shadowMeshes) {
+          sm.castShadow = nearShadow;
+        }
+      }
     }
   }
 
@@ -447,6 +492,9 @@ export async function attachFullWorld(
     quality,
     {
       replaceBuildings: true,
+      filterColliderBuildings(buildings) {
+        return filterChunkColliderBuildings(buildings, city.landmarks);
+      },
       onChunkData(chunk, group) {
         const bldGroup = buildDistrictBuildings(chunk, scans, quality, city.landmarks, bldMats);
         const geos: THREE.BufferGeometry[] = [];
@@ -487,10 +535,10 @@ export async function attachFullWorld(
       const clock = time ?? simClock;
       stream.update(playerX, playerZ);
       bldMats.update();
-      flora.update(dt);
+      flora.update(dt, playerX, playerZ);
       props.update(dt, clock);
       monorail.update(dt);
-      landmarks.update(dt);
+      landmarks.update(dt, playerX, playerZ);
     },
     dispose() {
       stream.dispose();

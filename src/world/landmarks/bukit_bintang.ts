@@ -1,8 +1,9 @@
 import * as THREE from 'three';
 import { G } from '../../core/shared.ts';
 import type { LandmarkAnchor, QualityConfig } from '../../core/types.ts';
-import { createCurtainWallTextures, scaleBoxUVs } from '../buildings.ts';
+import { scaleBoxUVs } from '../buildings.ts';
 import type { ScanTextures } from '../scans.ts';
+import { SIDEWALK_Y } from '../world.ts';
 import type { LandmarkBuildResult } from './petronas.ts';
 
 function makeArchitecturalSignTexture(
@@ -14,7 +15,13 @@ function makeArchitecturalSignTexture(
   title: string,
   subtitle?: string,
   borderWidth = 4,
-): THREE.CanvasTexture {
+): THREE.Texture {
+  if (typeof document === 'undefined') {
+    const dt = new THREE.DataTexture(new Uint8Array([32, 36, 42, 255]), 1, 1, THREE.RGBAFormat);
+    dt.colorSpace = THREE.SRGBColorSpace;
+    dt.needsUpdate = true;
+    return dt;
+  }
   const canvas = document.createElement('canvas');
   canvas.width = w;
   canvas.height = h;
@@ -46,7 +53,13 @@ function makeArchitecturalSignTexture(
 }
 
 // High-contrast LED typography overlay baked for architectural media screens.
-function makeMediaOverlayTexture(line1: string, line2: string, accentHex: string): THREE.CanvasTexture {
+function makeMediaOverlayTexture(line1: string, line2: string, accentHex: string): THREE.Texture {
+  if (typeof document === 'undefined') {
+    const dt = new THREE.DataTexture(new Uint8Array([240, 220, 160, 255]), 1, 1, THREE.RGBAFormat);
+    dt.colorSpace = THREE.SRGBColorSpace;
+    dt.needsUpdate = true;
+    return dt;
+  }
   const w = 1024;
   const h = 512;
   const canvas = document.createElement('canvas');
@@ -142,7 +155,7 @@ function makeArchitecturalScreenMat(
         float ribbon2 = smoothstep(0.035, 0.0, abs(fract(vUv.y * 2.2 + t * 0.11 - vUv.x * 0.45) - 0.5));
         vec3 col = mid + uC3 * (ribbon * 0.55 + ribbon2 * waveB * 0.35);
 
-        // Crisp typographic overlay panning gently across curved glass media screen.
+        // Crisp typographic overlay centered across curved glass media screen.
         vec4 txt = texture2D(uOverlay, vec2(vUv.x * 1.0, vUv.y));
         col = mix(col, txt.rgb, txt.a * 0.94);
 
@@ -157,7 +170,8 @@ function makeArchitecturalScreenMat(
         float bezel = smoothstep(0.0, 0.03, min(bx, by));
         col = mix(vec3(0.025, 0.03, 0.038), col, bezel);
 
-        col *= mix(0.76, 1.16, uNight);
+        // Gently push past 1.15 HDR bloom threshold at dusk/night for clean selective glow.
+        col *= mix(0.78, 1.32, uNight);
         gl_FragColor = vec4(col, 1.0);
         #include <tonemapping_fragment>
         #include <colorspace_fragment>
@@ -173,8 +187,37 @@ function scaledBox(sx: number, sy: number, sz: number, tileM = 4.0): THREE.BoxGe
   return geo;
 }
 
-// Cube 10 corner mall: dark-anodized emerald glass curtain wall, champagne spandrel ledges,
-// recessed double-height retail arcade, cantilevered glass canopy, and tasteful curved LED wall.
+// Extrudes a clean horizontal ring sector in XZ matching CylinderGeometry theta convention (x = r*sin, z = r*cos).
+function buildArcRingGeo(
+  innerR: number,
+  outerR: number,
+  thetaStart: number,
+  thetaLength: number,
+  thickness: number,
+  segs = 24,
+): THREE.BufferGeometry {
+  const shape = new THREE.Shape();
+  for (let i = 0; i <= segs; i++) {
+    const a = thetaStart + (i / segs) * thetaLength;
+    const x = Math.sin(a) * outerR;
+    // Shape Y maps to -Z after rotateX(-PI/2), so store -cos(a)*r in shape Y.
+    const y = -Math.cos(a) * outerR;
+    if (i === 0) shape.moveTo(x, y);
+    else shape.lineTo(x, y);
+  }
+  for (let i = segs; i >= 0; i--) {
+    const a = thetaStart + (i / segs) * thetaLength;
+    shape.lineTo(Math.sin(a) * innerR, -Math.cos(a) * innerR);
+  }
+  shape.closePath();
+  const geo = new THREE.ExtrudeGeometry(shape, { depth: thickness, bevelEnabled: false });
+  geo.rotateX(-Math.PI * 0.5);
+  return geo;
+}
+
+// Hybrid 1:1 Cube 10 architectural corner showcase mounted cleanly proud of real OSM Lot 10.
+// Real OSM Lot 10 (heroTag: 'lot10', h = 29 m) renders natively in emerald curtain-wall glass;
+// its curved NW corner fits a circle at world (61.65, -3.06), r = 30.40 m, theta = [3.723, 4.770].
 export function buildCube10(
   anchor: LandmarkAnchor,
   quality: QualityConfig,
@@ -183,65 +226,42 @@ export function buildCube10(
   const group = new THREE.Group();
   group.name = 'landmark-cube-10';
   group.position.set(anchor.x, 0, anchor.z);
-  group.rotation.y = 0.34;
 
   const isLow = quality.tier === 'low';
-  const castS = quality.shadows;
-  const castDetail = castS && !isLow;
+  const castDetail = quality.shadows && !isLow;
 
-  // High-res refined forest-emerald & smoked bronze reflective curtain wall (4 samplers).
-  const emeraldWall = createCurtainWallTextures({
-    glassHex: '#285a4c',
-    glassAltHex: '#3c6858',
-    mullionHex: '#181e22',
-    spandrelHex: '#1d3630',
-    bays: 8,
-    floors: 8,
-    litChance: 0.42,
-    seed: 10.7,
-    warmBias: 0.78,
-    anisotropy: isLow ? 2 : 8,
-    repeatX: 1.5,
-    repeatY: 1.0,
-  });
-
-  const glassFacadeMat = new THREE.MeshStandardMaterial({
-    color: 0xffffff,
-    map: emeraldWall.map,
-    normalMap: emeraldWall.normalMap,
-    normalScale: new THREE.Vector2(1.05, 1.05),
-    roughnessMap: emeraldWall.roughnessMap,
-    roughness: 1.0,
-    metalness: 0.72,
-    envMapIntensity: 1.48,
-    emissive: 0xffffff,
-    emissiveMap: emeraldWall.emissiveMap,
-    emissiveIntensity: 0.05 + G.uNight.value * 1.15,
-  });
+  // Offset from landmark anchor (44.5, 44.2) to Lot 10's verified OSM NW corner circle center (61.65, -3.06).
+  const cx = 61.65 - anchor.x;
+  const cz = -3.06 - anchor.z;
+  const wallR = 30.40;
+  const thetaStart = 3.74;
+  const thetaLen = 0.99;
 
   const anodizedMat = new THREE.MeshStandardMaterial({
-    color: 0x20262b,
+    color: 0x1e2429,
     roughness: 0.34,
     metalness: 0.78,
     envMapIntensity: 1.25,
   });
 
   const champagneMat = new THREE.MeshStandardMaterial({
-    color: 0xc2b8a3,
-    roughness: 0.32,
-    metalness: 0.74,
-    envMapIntensity: 1.35,
+    color: 0xc8a962,
+    roughness: 0.30,
+    metalness: 0.78,
+    envMapIntensity: 1.38,
   });
 
-  const emeraldFinMat = new THREE.MeshStandardMaterial({
-    color: 0x164a3b,
-    roughness: 0.28,
-    metalness: 0.68,
-    envMapIntensity: 1.35,
+  const graniteMat = new THREE.MeshStandardMaterial({
+    color: 0x9b9890,
+    map: scans?.concrete.map ?? null,
+    normalMap: scans?.concrete.normalMap ?? null,
+    roughnessMap: scans?.concrete.roughnessMap ?? null,
+    roughness: 0.84,
+    metalness: 0.06,
   });
 
   const canopyGlassMat = new THREE.MeshStandardMaterial({
-    color: 0x628c88,
+    color: 0x3b7268,
     transparent: true,
     opacity: 0.62,
     roughness: 0.14,
@@ -249,54 +269,15 @@ export function buildCube10(
     envMapIntensity: 1.4,
   });
 
-  // Dedicated retail storefront glass curtain wall for Cube 10 double-height ground floor.
-  const retailWall = createCurtainWallTextures({
-    glassHex: '#20262a',
-    glassAltHex: '#2e3430',
-    mullionHex: '#101416',
-    spandrelHex: '#14181a',
-    bays: 8,
-    floors: 2,
-    litChance: 0.85,
-    seed: 14.2,
-    warmBias: 0.92,
-    anisotropy: isLow ? 2 : 8,
-    repeatX: 1.5,
-    repeatY: 1.0,
-  });
-
-  const retailGlowMat = new THREE.MeshStandardMaterial({
-    color: 0xffffff,
-    map: retailWall.map,
-    normalMap: retailWall.normalMap,
-    roughnessMap: retailWall.roughnessMap,
-    roughness: 1.0,
-    metalness: 0.65,
-    envMapIntensity: 1.35,
-    emissive: 0xffdfad,
-    emissiveMap: retailWall.emissiveMap,
-    emissiveIntensity: 0.14 + G.uNight.value * 0.92,
-  });
-
-  const roofConcreteMat = new THREE.MeshStandardMaterial({
-    color: 0x8d9298,
-    map: scans?.concrete.map ?? null,
-    normalMap: scans?.concrete.normalMap ?? null,
-    roughnessMap: scans?.concrete.roughnessMap ?? null,
-    roughness: 0.92,
-    metalness: 0.06,
-  });
-
   const screenOverlay = makeMediaOverlayTexture('CUBE 10', 'BUKIT BINTANG  •  KL', '#e2b658');
   const screenMat = makeArchitecturalScreenMat(0.35, screenOverlay, 'emerald');
 
-  // Restrained architectural backlit signage (brushed bronze/white on dark charcoal fascia).
   const signTex = makeArchitecturalSignTexture(
     512,
     144,
     '#141a1d',
-    '#f4f1ea',
-    '#c8a45c',
+    '#f6f1e6',
+    '#d2aa54',
     'CUBE 10',
     'BUKIT BINTANG',
     3,
@@ -305,149 +286,130 @@ export function buildCube10(
     map: signTex,
     emissive: 0xffe4b8,
     emissiveMap: signTex,
-    emissiveIntensity: 0.18 + G.uNight.value * 0.88,
-    roughness: 0.35,
-    metalness: 0.3,
+    emissiveIntensity: 0.18 + G.uNight.value * 1.15,
+    roughness: 0.32,
+    metalness: 0.35,
   });
 
-  // Main emerald curtain-wall massing positioned cleanly behind Jalan Sultan Ismail monorail corridor.
-  const body = new THREE.Mesh(new THREE.BoxGeometry(36, 22, 30), glassFacadeMat);
-  body.position.set(10, 17.0, 2);
-  body.castShadow = castS;
-  body.receiveShadow = true;
-  group.add(body);
-
-  // Recessed double-height ground retail showroom bays (y = 0..6.0).
-  const groundCore = new THREE.Mesh(new THREE.BoxGeometry(33.2, 6.0, 27.2), retailGlowMat);
-  groundCore.position.set(10, 3.0, 2);
-  groundCore.receiveShadow = true;
-  group.add(groundCore);
-
-  // Dark anodized structural colonnade columns around ground-floor arcade.
-  for (let i = 0; i <= 5; i++) {
-    const xPos = -7.6 + i * 7.0;
-    const colN = new THREE.Mesh(new THREE.BoxGeometry(0.95, 6.2, 0.95), anodizedMat);
-    colN.position.set(xPos, 3.1, -12.6);
-    colN.castShadow = castDetail;
-    group.add(colN);
-  }
-  for (let i = 0; i <= 4; i++) {
-    const zPos = -12.4 + i * 7.1;
-    const colW = new THREE.Mesh(new THREE.BoxGeometry(0.95, 6.2, 0.95), anodizedMat);
-    colW.position.set(-7.6, 3.1, zPos);
-    colW.castShadow = castDetail;
-    group.add(colW);
-  }
-
-  // Champagne-silver horizontal spandrel cornice ledges wrapping the tower cleanly.
-  for (const ly of [6.1, 11.4, 16.8, 22.2, 27.9]) {
-    const ledge = new THREE.Mesh(new THREE.BoxGeometry(36.8, 0.52, 30.8), champagneMat);
-    ledge.position.set(10, ly, 2);
-    ledge.castShadow = castDetail;
-    ledge.receiveShadow = true;
-    group.add(ledge);
-  }
-
-  // Crisp vertical deep-emerald & bronze architectural fins along north and west street facades.
-  for (let i = 0; i <= 10; i++) {
-    const fx = -7.2 + i * 3.45;
-    const finN = new THREE.Mesh(new THREE.BoxGeometry(0.28, 21.8, 0.72), emeraldFinMat);
-    finN.position.set(fx, 17.0, -13.15);
-    group.add(finN);
-  }
-  for (let i = 0; i <= 8; i++) {
-    const fz = -12.0 + i * 3.48;
-    const finW = new THREE.Mesh(new THREE.BoxGeometry(0.72, 21.8, 0.28), emeraldFinMat);
-    finW.position.set(-8.15, 17.0, fz);
-    group.add(finW);
-  }
-
-  // Cantilevered steel-and-glass entrance canopy framing Jalan Bukit Bintang frontage.
-  const canopyFrameN = new THREE.Mesh(new THREE.BoxGeometry(28, 0.35, 4.6), anodizedMat);
-  canopyFrameN.position.set(10, 6.35, -15.3);
-  canopyFrameN.castShadow = castDetail;
-  const canopyGlassN = new THREE.Mesh(new THREE.BoxGeometry(27.2, 0.14, 4.1), canopyGlassMat);
-  canopyGlassN.position.set(10, 6.52, -15.3);
-  group.add(canopyFrameN, canopyGlassN);
-
-  const canopyFrameW = new THREE.Mesh(new THREE.BoxGeometry(4.2, 0.35, 20), anodizedMat);
-  canopyFrameW.position.set(-10.1, 6.35, 4.5);
-  canopyFrameW.castShadow = castDetail;
-  const canopyGlassW = new THREE.Mesh(new THREE.BoxGeometry(3.7, 0.14, 19.2), canopyGlassMat);
-  canopyGlassW.position.set(-10.1, 6.52, 4.5);
-  group.add(canopyFrameW, canopyGlassW);
-
-  // Recessed rooftop parapet screen + concrete deck + HVAC penthouse chillers.
-  const roofDeck = new THREE.Mesh(scaledBox(35.2, 0.6, 29.2, 6), roofConcreteMat);
-  roofDeck.position.set(10, 28.2, 2);
-  roofDeck.receiveShadow = true;
-  group.add(roofDeck);
-
-  const crown = new THREE.Mesh(new THREE.BoxGeometry(30.5, 4.8, 24.5), anodizedMat);
-  crown.position.set(10, 30.8, 2);
-  crown.castShadow = castDetail;
-  const crownCap = new THREE.Mesh(new THREE.BoxGeometry(31.2, 0.45, 25.2), champagneMat);
-  crownCap.position.set(10, 33.3, 2);
-  const hvacA = new THREE.Mesh(scaledBox(10.5, 2.8, 7.0, 4), roofConcreteMat);
-  hvacA.position.set(14, 34.6, 4);
-  group.add(crown, crownCap, hvacA);
-
-  // Curved dark-bezel architectural corner LED media wall clearing all horizontal ledges & fins by >0.8 m.
-  const scrCx = -3.7;
-  const scrCz = -8.7;
-  const bezelBot = new THREE.Mesh(
-    new THREE.CylinderGeometry(7.72, 7.72, 0.55, 24, 1, false, Math.PI * 0.88, Math.PI * 0.76),
-    anodizedMat,
-  );
-  bezelBot.position.set(scrCx, 8.2, scrCz);
-  const bezelTop = bezelBot.clone();
-  bezelTop.position.y = 21.1;
+  // 1. Sculpted dark-bezel curved emerald LED media wall mounted 0.78 m proud of Lot 10's curved corner.
   const screenBack = new THREE.Mesh(
-    new THREE.CylinderGeometry(7.32, 7.32, 12.6, 24, 1, true, Math.PI * 0.89, Math.PI * 0.74),
+    new THREE.CylinderGeometry(wallR + 0.45, wallR + 0.45, 13.0, 24, 1, true, thetaStart, thetaLen),
     anodizedMat,
   );
-  screenBack.position.set(scrCx, 14.65, scrCz);
+  screenBack.position.set(cx, 15.0, cz);
+
   const curvedScreen = new THREE.Mesh(
-    new THREE.CylinderGeometry(7.55, 7.55, 12.4, 28, 1, true, Math.PI * 0.90, Math.PI * 0.72),
+    new THREE.CylinderGeometry(wallR + 0.78, wallR + 0.78, 12.5, 28, 1, true, thetaStart + 0.015, thetaLen - 0.03),
     screenMat,
   );
-  curvedScreen.position.set(scrCx, 14.65, scrCz);
-  group.add(bezelBot, bezelTop, screenBack, curvedScreen);
+  curvedScreen.position.set(cx, 15.0, cz);
 
-  // Clean metallic-trimmed "CUBE 10" fascia lettering mounted flush forward of top parapet.
-  const signBackN = new THREE.Mesh(new THREE.BoxGeometry(16.6, 4.6, 0.4), anodizedMat);
-  signBackN.position.set(12, 30.8, -10.5);
-  const signN = new THREE.Mesh(new THREE.PlaneGeometry(16.0, 4.2), signMat);
-  signN.position.set(12, 30.8, -10.74);
-  signN.rotation.y = Math.PI;
+  const bezelBot = new THREE.Mesh(
+    buildArcRingGeo(wallR + 0.15, wallR + 1.12, thetaStart - 0.01, thetaLen + 0.02, 0.52, 24),
+    anodizedMat,
+  );
+  bezelBot.position.set(cx, 8.2, cz);
 
-  const signBackW = new THREE.Mesh(new THREE.BoxGeometry(0.4, 4.6, 15.6), anodizedMat);
-  signBackW.position.set(-5.5, 30.8, 5);
-  const signW = new THREE.Mesh(new THREE.PlaneGeometry(15.0, 4.2), signMat);
-  signW.position.set(-5.74, 30.8, 5);
-  signW.rotation.y = -Math.PI * 0.5;
-  group.add(signBackN, signN, signBackW, signW);
+  const bezelTop = new THREE.Mesh(
+    buildArcRingGeo(wallR + 0.15, wallR + 1.12, thetaStart - 0.01, thetaLen + 0.02, 0.52, 24),
+    anodizedMat,
+  );
+  bezelTop.position.set(cx, 21.3, cz);
+
+  const trimBot = new THREE.Mesh(
+    buildArcRingGeo(wallR + 1.05, wallR + 1.20, thetaStart - 0.01, thetaLen + 0.02, 0.16, 24),
+    champagneMat,
+  );
+  trimBot.position.set(cx, 8.38, cz);
+
+  const trimTop = new THREE.Mesh(
+    buildArcRingGeo(wallR + 1.05, wallR + 1.20, thetaStart - 0.01, thetaLen + 0.02, 0.16, 24),
+    champagneMat,
+  );
+  trimTop.position.set(cx, 21.52, cz);
+
+  group.add(screenBack, curvedScreen, bezelBot, bezelTop, trimBot, trimTop);
+
+  // Vertical anodized corner framing mullions bracketing the LED wall cleanly from canopy to parapet.
+  for (const a of [thetaStart - 0.01, thetaStart + thetaLen + 0.01]) {
+    const fin = new THREE.Mesh(new THREE.BoxGeometry(0.55, 22.6, 0.95), anodizedMat);
+    fin.position.set(cx + Math.sin(a) * (wallR + 0.65), 17.8, cz + Math.cos(a) * (wallR + 0.65));
+    fin.rotation.y = a;
+    group.add(fin);
+  }
+
+  // 2. Double-height anodized colonnade canopy wrapping the curved plaza corner (anchored on SIDEWALK_Y = 0.14).
+  const canopyFrameOuter = new THREE.Mesh(
+    buildArcRingGeo(wallR + 3.45, wallR + 3.85, thetaStart - 0.02, thetaLen + 0.04, 0.42, 24),
+    anodizedMat,
+  );
+  canopyFrameOuter.position.set(cx, 6.22, cz);
+  canopyFrameOuter.castShadow = castDetail;
+
+  const canopyTrimLip = new THREE.Mesh(
+    buildArcRingGeo(wallR + 3.82, wallR + 3.94, thetaStart - 0.02, thetaLen + 0.04, 0.16, 24),
+    champagneMat,
+  );
+  canopyTrimLip.position.set(cx, 6.36, cz);
+
+  const canopyGlass = new THREE.Mesh(
+    buildArcRingGeo(wallR + 0.15, wallR + 3.5, thetaStart - 0.01, thetaLen + 0.02, 0.12, 24),
+    canopyGlassMat,
+  );
+  canopyGlass.position.set(cx, 6.42, cz);
+  group.add(canopyFrameOuter, canopyTrimLip, canopyGlass);
+
+  // 6 slim structural colonnade columns along r = 33.5 m (verified 7.85..19.2 m clear of road asphalt).
+  const colCount = 6;
+  const colH = 6.22 - SIDEWALK_Y;
+  for (let i = 0; i < colCount; i++) {
+    const a = thetaStart + 0.04 + (i / (colCount - 1)) * (thetaLen - 0.08);
+    const colX = cx + Math.sin(a) * (wallR + 3.15);
+    const colZ = cz + Math.cos(a) * (wallR + 3.15);
+    const plinth = new THREE.Mesh(new THREE.CylinderGeometry(0.42, 0.46, 0.56, 10), graniteMat);
+    plinth.position.set(colX, SIDEWALK_Y + 0.28, colZ);
+    const col = new THREE.Mesh(new THREE.CylinderGeometry(0.28, 0.30, colH - 0.56, 10), anodizedMat);
+    col.position.set(colX, SIDEWALK_Y + 0.56 + (colH - 0.56) * 0.5, colZ);
+    col.castShadow = castDetail;
+    const beam = new THREE.Mesh(new THREE.BoxGeometry(0.26, 0.30, 3.25), anodizedMat);
+    beam.position.set(cx + Math.sin(a) * (wallR + 1.8), 6.28, cz + Math.cos(a) * (wallR + 1.8));
+    beam.rotation.y = a;
+    group.add(plinth, col, beam);
+  }
+
+  // 3. Brushed-gold "CUBE 10" corner crown fascia rising cleanly above Lot 10's 29.08 m OSM roofline.
+  const crownBack = new THREE.Mesh(
+    new THREE.CylinderGeometry(wallR + 0.42, wallR + 0.42, 4.4, 24, 1, true, thetaStart - 0.02, thetaLen + 0.04),
+    anodizedMat,
+  );
+  crownBack.position.set(cx, 31.25, cz);
+
+  const crownCap = new THREE.Mesh(
+    buildArcRingGeo(wallR - 0.2, wallR + 0.88, thetaStart - 0.02, thetaLen + 0.04, 0.36, 24),
+    champagneMat,
+  );
+  crownCap.position.set(cx, 33.42, cz);
+
+  const crownSign = new THREE.Mesh(
+    new THREE.CylinderGeometry(wallR + 0.72, wallR + 0.72, 3.6, 24, 1, true, thetaStart + 0.14, thetaLen - 0.28),
+    signMat,
+  );
+  crownSign.position.set(cx, 31.25, cz);
+  group.add(crownBack, crownCap, crownSign);
 
   function update(_dt: number): void {
     const n = G.uNight.value;
-    glassFacadeMat.emissiveIntensity = 0.04 + n * 1.15;
-    retailGlowMat.emissiveIntensity = 0.14 + n * 0.92;
-    signMat.emissiveIntensity = 0.12 + n * 0.95;
+    signMat.emissiveIntensity = 0.14 + n * 1.15;
   }
 
   function dispose(): void {
     group.traverse((o) => {
       if (o instanceof THREE.Mesh) o.geometry.dispose();
     });
-    emeraldWall.dispose();
-    glassFacadeMat.dispose();
     anodizedMat.dispose();
     champagneMat.dispose();
-    emeraldFinMat.dispose();
+    graniteMat.dispose();
     canopyGlassMat.dispose();
-    retailWall.dispose();
-    retailGlowMat.dispose();
-    roofConcreteMat.dispose();
     screenOverlay.dispose();
     screenMat.dispose();
     signTex.dispose();
@@ -457,7 +419,8 @@ export function buildCube10(
   return { group, update, dispose };
 }
 
-// Bukit Bintang Crossing: dark-steel architectural media tower and slender digital totem pylon.
+// Bukit Bintang Crossing: dark-steel architectural corner media pylons raised cleanly on SIDEWALK_Y = 0.14
+// (positioned on verified open sidewalk plazas clear of both roads and real 1:1 OSM buildings).
 export function buildBukitBintangCorner(
   anchor: LandmarkAnchor,
   quality: QualityConfig,
@@ -467,26 +430,27 @@ export function buildBukitBintangCorner(
   group.name = 'landmark-bb-crossing';
   group.position.set(anchor.x, 0, anchor.z);
 
-  const castS = quality.shadows;
+  const isLow = quality.tier === 'low';
+  const castS = quality.shadows && !isLow;
   const frameMat = new THREE.MeshStandardMaterial({
     color: 0x1b2129,
     roughness: 0.36,
     metalness: 0.78,
     envMapIntensity: 1.25,
   });
-  const concMat = new THREE.MeshStandardMaterial({
-    color: 0xb0aba2,
+  const plinthMat = new THREE.MeshStandardMaterial({
+    color: 0x8e8b84,
     map: scans?.concrete.map ?? null,
     normalMap: scans?.concrete.normalMap ?? null,
     roughnessMap: scans?.concrete.roughnessMap ?? null,
-    roughness: 0.88,
+    roughness: 0.86,
     metalness: 0.05,
   });
   const bronzeTrimMat = new THREE.MeshStandardMaterial({
-    color: 0x9b8668,
-    roughness: 0.34,
-    metalness: 0.72,
-    envMapIntensity: 1.2,
+    color: 0xb89658,
+    roughness: 0.32,
+    metalness: 0.76,
+    envMapIntensity: 1.28,
   });
 
   const ovA = makeMediaOverlayTexture('BUKIT BINTANG', 'GOLDEN TRIANGLE  •  KL', '#f2a444');
@@ -508,72 +472,71 @@ export function buildBukitBintangCorner(
     map: bannerTex,
     emissive: 0xffe4aa,
     emissiveMap: bannerTex,
-    emissiveIntensity: 0.14 + G.uNight.value * 0.85,
-    roughness: 0.38,
-    metalness: 0.25,
+    emissiveIntensity: 0.14 + G.uNight.value * 1.05,
+    roughness: 0.36,
+    metalness: 0.28,
   });
 
-  // NW corner structural media tower well west of the Monorail guideway.
-  const nwTower = new THREE.Mesh(scaledBox(20, 22, 18, 5), concMat);
-  nwTower.position.set(-29, 11, -28);
-  nwTower.castShadow = castS;
-  nwTower.receiveShadow = true;
-  group.add(nwTower);
-
-  // Horizontal bronze-anodized cornice bands breaking up tower cladding.
-  for (const cy of [5.4, 11.8, 18.2, 22.2]) {
-    const band = new THREE.Mesh(new THREE.BoxGeometry(20.6, 0.45, 18.6), frameMat);
-    band.position.set(-29, cy, -28);
-    group.add(band);
-  }
-  const nwCap = new THREE.Mesh(new THREE.BoxGeometry(20.9, 0.4, 18.9), bronzeTrimMat);
-  nwCap.position.set(-29, 22.55, -28);
-  group.add(nwCap);
-
-  // Curved dark-steel framed architectural LED display.
+  // NW corner sleek dark-steel architectural media totem at verified open sidewalk (-21, -20).
+  const nwX = -21;
+  const nwZ = -20;
+  const nwPlinth = new THREE.Mesh(scaledBox(5.2, 0.9, 5.2, 2), plinthMat);
+  nwPlinth.position.set(nwX, SIDEWALK_Y + 0.45, nwZ);
+  const nwCore = new THREE.Mesh(new THREE.BoxGeometry(4.4, 17.6, 4.4), frameMat);
+  nwCore.position.set(nwX, SIDEWALK_Y + 0.9 + 8.8, nwZ);
+  nwCore.castShadow = castS;
+  nwCore.receiveShadow = true;
+  const nwCap = new THREE.Mesh(new THREE.BoxGeometry(4.9, 0.42, 4.9), bronzeTrimMat);
+  nwCap.position.set(nwX, SIDEWALK_Y + 18.7, nwZ);
   const nwScreen = new THREE.Mesh(
-    new THREE.CylinderGeometry(11.5, 11.5, 14.2, 24, 1, true, Math.PI * 0.05, Math.PI * 0.65),
+    new THREE.CylinderGeometry(3.45, 3.45, 11.2, 20, 1, true, Math.PI * 0.02, Math.PI * 0.56),
     screenA,
   );
-  nwScreen.position.set(-27, 13.0, -26);
+  nwScreen.position.set(nwX, SIDEWALK_Y + 11.8, nwZ);
   const nwBezelBot = new THREE.Mesh(
-    new THREE.CylinderGeometry(11.68, 11.68, 0.5, 20, 1, false, Math.PI * 0.04, Math.PI * 0.67),
+    new THREE.CylinderGeometry(3.62, 3.62, 0.38, 20, 1, false, Math.PI * 0.0, Math.PI * 0.60),
     frameMat,
   );
-  nwBezelBot.position.set(-27, 5.75, -26);
+  nwBezelBot.position.set(nwX, SIDEWALK_Y + 6.0, nwZ);
   const nwBezelTop = nwBezelBot.clone();
-  nwBezelTop.position.y = 20.25;
-  group.add(nwScreen, nwBezelBot, nwBezelTop);
+  nwBezelTop.position.y = SIDEWALK_Y + 17.6;
 
-  // Metallic "SIMPANG BINTANG" sign mounted cleanly outward past the curved screen and below y=5.75.
-  const nwBannerBack = new THREE.Mesh(new THREE.BoxGeometry(14.4, 3.9, 0.35), frameMat);
-  nwBannerBack.position.set(-17.4, 3.6, -16.4);
+  // Backlit "SIMPANG BINTANG" sign angled cleanly toward the scramble crossing above sidewalk headroom.
+  const nwBannerBack = new THREE.Mesh(new THREE.BoxGeometry(6.6, 1.9, 0.28), frameMat);
+  nwBannerBack.position.set(nwX + 2.4, SIDEWALK_Y + 4.2, nwZ + 2.4);
   nwBannerBack.rotation.y = Math.PI * 0.25;
-  const nwBanner = new THREE.Mesh(new THREE.PlaneGeometry(13.8, 3.5), bannerMat);
-  nwBanner.position.set(-17.2, 3.6, -16.2);
+  const nwBanner = new THREE.Mesh(new THREE.PlaneGeometry(6.2, 1.65), bannerMat);
+  nwBanner.position.set(nwX + 2.52, SIDEWALK_Y + 4.2, nwZ + 2.52);
   nwBanner.rotation.y = Math.PI * 0.25;
-  group.add(nwBannerBack, nwBanner);
+  group.add(nwPlinth, nwCore, nwCap, nwScreen, nwBezelBot, nwBezelTop, nwBannerBack, nwBanner);
 
-  // Warm night crossing illumination across yellow scramble box.
-  const bbGlow = new THREE.PointLight(0xffcb88, 0, 68, 1.5);
-  bbGlow.position.set(0, 12, 0);
-  group.add(bbGlow);
-
-  // SW corner sleek digital totem pylon framed in dark steel & bronze trim.
-  const pylon = new THREE.Mesh(new THREE.BoxGeometry(4.2, 18.2, 4.2), frameMat);
-  pylon.position.set(-25, 9.1, 25);
+  // SW corner sleek digital totem pylon at verified open sidewalk (-23, 23).
+  const swX = -23;
+  const swZ = 23;
+  const swPlinth = new THREE.Mesh(scaledBox(4.8, 0.85, 4.8, 2), plinthMat);
+  swPlinth.position.set(swX, SIDEWALK_Y + 0.425, swZ);
+  const pylon = new THREE.Mesh(new THREE.BoxGeometry(4.0, 17.2, 4.0), frameMat);
+  pylon.position.set(swX, SIDEWALK_Y + 0.85 + 8.6, swZ);
   pylon.castShadow = castS;
-  const pylonCap = new THREE.Mesh(new THREE.BoxGeometry(4.5, 0.4, 4.5), bronzeTrimMat);
-  pylonCap.position.set(-25, 18.3, 25);
-  const pylonLed = new THREE.Mesh(new THREE.PlaneGeometry(3.6, 11.4), screenB);
-  pylonLed.position.set(-22.75, 10.6, 22.75);
+  const pylonCap = new THREE.Mesh(new THREE.BoxGeometry(4.4, 0.4, 4.4), bronzeTrimMat);
+  pylonCap.position.set(swX, SIDEWALK_Y + 18.2, swZ);
+  const pylonLed = new THREE.Mesh(new THREE.PlaneGeometry(3.4, 11.0), screenB);
+  pylonLed.position.set(swX + 2.15, SIDEWALK_Y + 11.2, swZ - 2.15);
   pylonLed.rotation.y = Math.PI * 0.75;
-  group.add(pylon, pylonCap, pylonLed);
+  group.add(swPlinth, pylon, pylonCap, pylonLed);
+
+  // Warm night crossing illumination across yellow scramble box (desktop only).
+  let bbGlow: THREE.PointLight | null = null;
+  if (!isLow) {
+    bbGlow = new THREE.PointLight(0xffcb88, 0, 68, 1.5);
+    bbGlow.position.set(0, 12, 0);
+    group.add(bbGlow);
+  }
 
   function update(_dt: number): void {
     const n = G.uNight.value;
-    bbGlow.intensity = n > 0.05 ? 18 + n * 145 : 0;
-    bannerMat.emissiveIntensity = 0.1 + n * 0.92;
+    if (bbGlow) bbGlow.intensity = n > 0.05 ? 18 + n * 145 : 0;
+    bannerMat.emissiveIntensity = 0.1 + n * 1.05;
   }
 
   function dispose(): void {
@@ -581,7 +544,7 @@ export function buildBukitBintangCorner(
       if (o instanceof THREE.Mesh) o.geometry.dispose();
     });
     frameMat.dispose();
-    concMat.dispose();
+    plinthMat.dispose();
     bronzeTrimMat.dispose();
     ovA.dispose();
     ovB.dispose();
@@ -594,8 +557,9 @@ export function buildBukitBintangCorner(
   return { group, update, dispose };
 }
 
-// Bintang Pavilion: warm travertine/limestone facade (Poly Haven pavers), fluted monumental columns,
-// dark-bronze canopy, recessed bronze-glass atrium, granite Spanish Steps, and 3-tier crystal lotus fountain.
+// Hybrid 1:1 Bintang Pavilion entrance showcase: monumental fluted columns, cantilevered bronze canopy,
+// granite Spanish Steps, "BINTANG PAVILION" fascia, and sculpted 3-tier Crystal Lotus Fountain mounted
+// cleanly on Pavilion KL's real Jalan Bukit Bintang frontage plaza (SIDEWALK_Y = 0.14).
 export function buildBintangPavilion(
   anchor: LandmarkAnchor,
   quality: QualityConfig,
@@ -604,66 +568,35 @@ export function buildBintangPavilion(
   const group = new THREE.Group();
   group.name = 'landmark-bintang-pavilion';
   group.position.set(anchor.x, 0, anchor.z);
-  group.rotation.y = 0.14;
 
   const isLow = quality.tier === 'low';
-  const castS = quality.shadows;
-  const castDetail = castS && !isLow;
+  const castDetail = quality.shadows && !isLow;
 
-  // Warm sunlit cream travertine lifted cleanly from Poly Haven pavers (3 samplers).
-  const travertineMap = (() => {
-    const img = scans?.pavers.map.image as HTMLImageElement | HTMLCanvasElement | ImageBitmap | undefined;
-    if (!img || typeof document === 'undefined') return scans?.pavers.map ?? null;
-    try {
-      const c = document.createElement('canvas');
-      c.width = 512;
-      c.height = 512;
-      const ctx = c.getContext('2d');
-      if (!ctx) return scans?.pavers.map ?? null;
-      ctx.drawImage(img as CanvasImageSource, 0, 0, 512, 512);
-      const id = ctx.getImageData(0, 0, 512, 512);
-      const d = id.data;
-      let sum = 0;
-      for (let i = 0; i < d.length; i += 4) sum += d[i] * 0.299 + d[i + 1] * 0.587 + d[i + 2] * 0.114;
-      const scale = 224 / Math.max(12, sum / (512 * 512));
-      for (let i = 0; i < d.length; i += 4) {
-        const l = (d[i] * 0.299 + d[i + 1] * 0.587 + d[i + 2] * 0.114) * scale;
-        const g = (l - 224) * 1.15 + 224;
-        d[i] = Math.max(0, Math.min(255, Math.round(g * 1.02)));
-        d[i + 1] = Math.max(0, Math.min(255, Math.round(g * 0.98)));
-        d[i + 2] = Math.max(0, Math.min(255, Math.round(g * 0.88)));
-      }
-      ctx.putImageData(id, 0, 0);
-      const tex = new THREE.CanvasTexture(c);
-      tex.wrapS = THREE.RepeatWrapping;
-      tex.wrapT = THREE.RepeatWrapping;
-      tex.colorSpace = THREE.SRGBColorSpace;
-      tex.anisotropy = isLow ? 2 : 8;
-      tex.needsUpdate = true;
-      return tex;
-    } catch {
-      return scans?.pavers.map ?? null;
-    }
-  })();
+  // Sub-group positioned on Pavilion KL's verified open Jalan Bukit Bintang plaza origin (198.5, -192.5),
+  // oriented along outward plaza normal (-0.553, +0.833) -> yaw = -0.586 rad.
+  const plaza = new THREE.Group();
+  plaza.position.set(198.5 - anchor.x, 0, -192.5 - anchor.z);
+  plaza.rotation.y = Math.atan2(-0.553, 0.833);
+  group.add(plaza);
 
+  // Warm sunlit cream travertine for fluted columns and fountain coping lip.
   const stoneMat = new THREE.MeshStandardMaterial({
     color: 0xf4ead8,
-    map: travertineMap,
+    map: scans?.pavers.map ?? null,
     normalMap: scans?.pavers.normalMap ?? null,
-    normalScale: new THREE.Vector2(0.75, 0.75),
+    normalScale: new THREE.Vector2(0.7, 0.7),
     roughnessMap: scans?.pavers.roughnessMap ?? null,
-    roughness: 0.82,
+    roughness: 0.80,
     metalness: 0.05,
     emissive: 0xffd596,
-    emissiveIntensity: 0.02 + G.uNight.value * 0.16,
+    emissiveIntensity: 0.02 + G.uNight.value * 0.18,
   });
 
-  // Two-tone honed light-grey granite for entrance steps and fountain coping.
   const graniteMat = new THREE.MeshStandardMaterial({
     color: 0xc2beb6,
     map: scans?.concrete.map ?? null,
     normalMap: scans?.concrete.normalMap ?? null,
-    normalScale: new THREE.Vector2(0.75, 0.75),
+    normalScale: new THREE.Vector2(0.72, 0.72),
     roughnessMap: scans?.concrete.roughnessMap ?? null,
     roughness: 0.76,
     metalness: 0.08,
@@ -681,36 +614,6 @@ export function buildBintangPavilion(
     roughness: 0.30,
     metalness: 0.80,
     envMapIntensity: 1.4,
-  });
-
-  // Multi-pane bronze reflective curtain-wall atrium (4 samplers).
-  const atriumSet = createCurtainWallTextures({
-    glassHex: '#5a5042',
-    glassAltHex: '#465862',
-    mullionHex: '#282018',
-    spandrelHex: '#33281e',
-    bays: 6,
-    floors: 6,
-    litChance: 0.62,
-    seed: 22.4,
-    warmBias: 0.94,
-    anisotropy: isLow ? 2 : 8,
-    repeatX: 1.6,
-    repeatY: 1.0,
-  });
-
-  const atriumMat = new THREE.MeshStandardMaterial({
-    color: 0xffffff,
-    map: atriumSet.map,
-    normalMap: atriumSet.normalMap,
-    normalScale: new THREE.Vector2(1.0, 1.0),
-    roughnessMap: atriumSet.roughnessMap,
-    roughness: 1.0,
-    metalness: 0.72,
-    envMapIntensity: 1.48,
-    emissive: 0xffffff,
-    emissiveMap: atriumSet.emissiveMap,
-    emissiveIntensity: 0.06 + G.uNight.value * 1.18,
   });
 
   const coveGlowMat = new THREE.MeshBasicMaterial({ color: 0xffd288 });
@@ -779,138 +682,109 @@ export function buildBintangPavilion(
     map: signTex,
     emissive: 0xffe2a0,
     emissiveMap: signTex,
-    emissiveIntensity: 0.16 + G.uNight.value * 0.92,
+    emissiveIntensity: 0.16 + G.uNight.value * 1.05,
     roughness: 0.32,
     metalness: 0.45,
   });
 
-  // Main warm travertine mall block with recessed central atrium niche.
-  const leftWing = new THREE.Mesh(scaledBox(18, 30, 38, 6), stoneMat);
-  leftWing.position.set(-28, 15, -20);
-  leftWing.castShadow = castS;
-  leftWing.receiveShadow = true;
-  const rightWing = new THREE.Mesh(scaledBox(18, 30, 38, 6), stoneMat);
-  rightWing.position.set(28, 15, -20);
-  rightWing.castShadow = castS;
-  rightWing.receiveShadow = true;
-  const backCore = new THREE.Mesh(scaledBox(40, 30, 33, 6), stoneMat);
-  backCore.position.set(0, 15, -22.5);
-  backCore.receiveShadow = true;
-  group.add(leftWing, rightWing, backCore);
-
-  // Classical stepped limestone roof entablature & parapet coping.
-  const entab = new THREE.Mesh(scaledBox(76.2, 2.2, 40.4, 6), stoneMat);
-  entab.position.set(0, 30.8, -19.5);
-  entab.castShadow = castDetail;
-  const cornice = new THREE.Mesh(new THREE.BoxGeometry(77.6, 0.75, 41.8), champagneGoldMat);
-  cornice.position.set(0, 32.15, -19.5);
-  const roofTrim = new THREE.Mesh(scaledBox(38, 2.6, 18, 6), atriumMat);
-  roofTrim.position.set(0, 33.4, -20);
-  group.add(entab, cornice, roofTrim);
-
-  // Deeply recessed multi-pane reflective bronze-glass atrium wall.
-  const atriumGlass = new THREE.Mesh(new THREE.BoxGeometry(38.2, 25.4, 1.4), atriumMat);
-  atriumGlass.position.set(0, 13.8, -5.6);
-  atriumGlass.receiveShadow = true;
-  group.add(atriumGlass);
-
-  // Bronze vertical atrium pilasters dividing glass facade crisply.
-  for (let i = -2; i <= 2; i++) {
-    const mullion = new THREE.Mesh(new THREE.BoxGeometry(0.65, 25.8, 0.9), bronzeMat);
-    mullion.position.set(i * 9.0, 13.8, -4.6);
-    group.add(mullion);
-  }
-
-  // Monumental fluted limestone columns with granite plinths and stepped bronze capitals.
-  for (const cx of [-31, -21, 21, 31]) {
-    const plinth = new THREE.Mesh(scaledBox(3.8, 2.4, 3.8, 3), graniteMat);
-    plinth.position.set(cx, 1.2, 0.4);
-    const shaft = new THREE.Mesh(new THREE.CylinderGeometry(1.42, 1.62, 24.4, 18), stoneMat);
-    shaft.position.set(cx, 14.6, 0.4);
+  // 1. Monumental fluted limestone columns framing Pavilion KL's entrance atrium (anchored on SIDEWALK_Y = 0.14).
+  for (const colX of [-12.2, -7.4, 7.4, 12.2]) {
+    const plinth = new THREE.Mesh(scaledBox(3.1, 2.2, 3.1, 3), graniteMat);
+    plinth.position.set(colX, SIDEWALK_Y + 1.1, 0.6);
+    const shaft = new THREE.Mesh(new THREE.CylinderGeometry(1.12, 1.28, 22.0, 16), stoneMat);
+    shaft.position.set(colX, SIDEWALK_Y + 2.2 + 11.0, 0.6);
     shaft.castShadow = castDetail;
     shaft.receiveShadow = true;
-    const cap = new THREE.Mesh(new THREE.BoxGeometry(3.8, 1.2, 3.8), champagneGoldMat);
-    cap.position.set(cx, 27.2, 0.4);
-    const uplight = new THREE.Mesh(new THREE.BoxGeometry(2.6, 0.16, 0.35), coveGlowMat);
-    uplight.position.set(cx, 2.48, 2.15);
-    group.add(plinth, shaft, cap, uplight);
+    const cap = new THREE.Mesh(new THREE.BoxGeometry(3.2, 1.1, 3.2), champagneGoldMat);
+    cap.position.set(colX, SIDEWALK_Y + 24.75, 0.6);
+    const uplight = new THREE.Mesh(new THREE.BoxGeometry(2.1, 0.14, 0.3), coveGlowMat);
+    uplight.position.set(colX, SIDEWALK_Y + 2.28, 2.05);
+    plaza.add(plinth, shaft, cap, uplight);
   }
 
-  // Sculpted cantilevered dark-bronze entrance canopy with recessed warm soffit strips.
-  const canopyDeck = new THREE.Mesh(new THREE.BoxGeometry(44, 1.15, 13.5), bronzeMat);
-  canopyDeck.position.set(0, 13.4, 2.0);
-  canopyDeck.castShadow = castDetail;
-  const canopyRim = new THREE.Mesh(new THREE.BoxGeometry(44.8, 0.35, 14.2), champagneGoldMat);
-  canopyRim.position.set(0, 13.95, 2.0);
-  const soffitStrip = new THREE.Mesh(new THREE.PlaneGeometry(38, 8.6), coveGlowMat);
-  soffitStrip.rotation.x = Math.PI * 0.5;
-  soffitStrip.position.set(0, 12.78, 2.2);
-  group.add(canopyDeck, canopyRim, soffitStrip);
+  // Classical bronze entablature beam & champagne cornice spanning across the 4 monumental columns.
+  const entabBeam = new THREE.Mesh(new THREE.BoxGeometry(28.4, 1.6, 3.6), bronzeMat);
+  entabBeam.position.set(0, SIDEWALK_Y + 26.1, 0.6);
+  const entabCornice = new THREE.Mesh(new THREE.BoxGeometry(29.2, 0.55, 4.1), champagneGoldMat);
+  entabCornice.position.set(0, SIDEWALK_Y + 27.15, 0.6);
+  plaza.add(entabBeam, entabCornice);
 
-  // Wide terraced honed-granite Spanish Steps flanked by bronze handrail balustrades.
+  // 2. Sculpted cantilevered dark-bronze entrance canopy with recessed warm soffit glow strip.
+  const canopyDeck = new THREE.Mesh(new THREE.BoxGeometry(28.2, 0.95, 7.6), bronzeMat);
+  canopyDeck.position.set(0, SIDEWALK_Y + 11.2, 3.2);
+  canopyDeck.castShadow = castDetail;
+  const canopyRim = new THREE.Mesh(new THREE.BoxGeometry(28.8, 0.3, 8.1), champagneGoldMat);
+  canopyRim.position.set(0, SIDEWALK_Y + 11.72, 3.2);
+  const soffitStrip = new THREE.Mesh(new THREE.PlaneGeometry(23.5, 5.2), coveGlowMat);
+  soffitStrip.rotation.x = Math.PI * 0.5;
+  soffitStrip.position.set(0, SIDEWALK_Y + 10.68, 3.4);
+  plaza.add(canopyDeck, canopyRim, soffitStrip);
+
+  // 3. Crisp "BINTANG PAVILION" brushed-gold architectural fascia mounted proudly above the colonnade.
+  const signFrame = new THREE.Mesh(new THREE.BoxGeometry(22.4, 4.6, 0.45), bronzeMat);
+  signFrame.position.set(0, SIDEWALK_Y + 25.0, 2.35);
+  const sign = new THREE.Mesh(new THREE.PlaneGeometry(21.6, 4.2), signMat);
+  sign.position.set(0, SIDEWALK_Y + 25.0, 2.62);
+  plaza.add(signFrame, sign);
+
+  // 4. Wide terraced honed-granite Spanish Steps stepping cleanly onto SIDEWALK_Y = 0.14.
   for (let s = 0; s < 6; s++) {
-    const w = 36 - s * 1.4;
-    const step = new THREE.Mesh(scaledBox(w, 0.72, 2.25, 4), graniteMat);
-    step.position.set(0, 0.36 + (5 - s) * 0.72, 5.2 + s * 2.1);
+    const w = 18.8 - s * 0.7;
+    const stepH = 0.44;
+    const step = new THREE.Mesh(scaledBox(w, stepH, 1.45, 4), graniteMat);
+    step.position.set(0, SIDEWALK_Y + stepH * 0.5 + (5 - s) * stepH, 1.8 + s * 1.35);
     step.castShadow = castDetail;
     step.receiveShadow = true;
-    group.add(step);
+    plaza.add(step);
   }
   for (const side of [-1, 1]) {
-    const rail = new THREE.Mesh(new THREE.BoxGeometry(0.45, 0.9, 13.4), bronzeMat);
-    rail.position.set(side * 16.5, 2.8, 10.6);
-    rail.rotation.x = 0.32;
-    group.add(rail);
+    const rail = new THREE.Mesh(new THREE.BoxGeometry(0.36, 0.78, 8.6), bronzeMat);
+    rail.position.set(side * 9.2, SIDEWALK_Y + 1.85, 5.2);
+    rail.rotation.x = 0.30;
+    plaza.add(rail);
   }
 
-  // Crisp "BINTANG PAVILION" brushed-gold architectural fascia mounted cleanly forward of entablature.
-  const signFrame = new THREE.Mesh(new THREE.BoxGeometry(31.4, 6.2, 0.55), bronzeMat);
-  signFrame.position.set(0, 27.6, 1.05);
-  const sign = new THREE.Mesh(new THREE.PlaneGeometry(30.4, 5.7), signMat);
-  sign.position.set(0, 27.6, 1.38);
-  group.add(signFrame, sign);
-
-  // Sparkling 3-tier sculpted crystal lotus fountain centered on the entrance plaza.
-  const basin = new THREE.Mesh(new THREE.CylinderGeometry(10.6, 11.4, 1.35, 28), graniteMat);
-  basin.position.set(0, 0.675, 31);
+  // 5. Sparkling 3-tier sculpted Crystal Lotus Fountain centered on Pavilion's open entrance plaza (z = 16.5).
+  const fz = 16.5;
+  const basin = new THREE.Mesh(new THREE.CylinderGeometry(5.5, 6.0, 1.05, 28), graniteMat);
+  basin.position.set(0, SIDEWALK_Y + 0.525, fz);
   basin.castShadow = castDetail;
   basin.receiveShadow = true;
-  const basinLip = new THREE.Mesh(new THREE.TorusGeometry(10.55, 0.42, 10, 32), stoneMat);
+  const basinLip = new THREE.Mesh(new THREE.TorusGeometry(5.48, 0.28, 10, 32), stoneMat);
   basinLip.rotation.x = Math.PI * 0.5;
-  basinLip.position.set(0, 1.35, 31);
-  const pool = new THREE.Mesh(new THREE.CylinderGeometry(10.1, 10.1, 0.2, 28), fountainWaterMat);
-  pool.position.set(0, 1.24, 31);
-  group.add(basin, basinLip, pool);
+  basinLip.position.set(0, SIDEWALK_Y + 1.06, fz);
+  const pool = new THREE.Mesh(new THREE.CylinderGeometry(5.22, 5.22, 0.18, 28), fountainWaterMat);
+  pool.position.set(0, SIDEWALK_Y + 0.96, fz);
+  plaza.add(basin, basinLip, pool);
 
-  // Sculpted LatheGeometry lotus bowls instead of raw flat cylinders.
-  const stem = new THREE.Mesh(new THREE.CylinderGeometry(1.4, 2.4, 7.6, 16), bronzeMat);
-  stem.position.set(0, 4.4, 31);
-  group.add(stem);
+  const stem = new THREE.Mesh(new THREE.CylinderGeometry(0.85, 1.45, 5.6, 16), bronzeMat);
+  stem.position.set(0, SIDEWALK_Y + 3.4, fz);
+  plaza.add(stem);
 
   const bowlConfigs: Array<[number, number]> = [
-    [6.6, 2.9],
-    [4.4, 5.5],
-    [2.5, 7.9],
+    [3.65, SIDEWALK_Y + 2.2],
+    [2.45, SIDEWALK_Y + 4.15],
+    [1.40, SIDEWALK_Y + 5.95],
   ];
   for (const [r, ty] of bowlConfigs) {
     const profile = [
-      new THREE.Vector2(0.4, 0),
-      new THREE.Vector2(r * 0.35, 0.15),
-      new THREE.Vector2(r * 0.78, 0.55),
-      new THREE.Vector2(r, 1.05),
-      new THREE.Vector2(r * 0.94, 1.15),
-      new THREE.Vector2(r * 0.7, 0.72),
-      new THREE.Vector2(0.4, 0.42),
+      new THREE.Vector2(0.3, 0),
+      new THREE.Vector2(r * 0.38, 0.12),
+      new THREE.Vector2(r * 0.80, 0.42),
+      new THREE.Vector2(r, 0.78),
+      new THREE.Vector2(r * 0.93, 0.86),
+      new THREE.Vector2(r * 0.68, 0.54),
+      new THREE.Vector2(0.3, 0.32),
     ];
-    const bowl = new THREE.Mesh(new THREE.LatheGeometry(profile, 24), champagneGoldMat);
-    bowl.position.set(0, ty, 31);
+    const bowl = new THREE.Mesh(new THREE.LatheGeometry(profile, 22), champagneGoldMat);
+    bowl.position.set(0, ty, fz);
     bowl.castShadow = castDetail;
     const curtain = new THREE.Mesh(
-      new THREE.CylinderGeometry(r * 0.93, r * 0.86, 1.55, 22, 1, true),
+      new THREE.CylinderGeometry(r * 0.92, r * 0.85, 1.18, 20, 1, true),
       fountainWaterMat,
     );
-    curtain.position.set(0, ty - 0.1, 31);
-    group.add(bowl, curtain);
+    curtain.position.set(0, ty - 0.08, fz);
+    plaza.add(bowl, curtain);
   }
 
   // Graceful arcing parabolic water jets leaping inward from rim nozzles.
@@ -920,28 +794,27 @@ export function buildBintangPavilion(
     const pts: THREE.Vector3[] = [];
     for (let k = 0; k <= 8; k++) {
       const t = k / 8;
-      const rad = 8.9 * (1 - t * 0.65);
-      const y = 1.45 + Math.sin(t * Math.PI) * 3.8;
-      pts.push(new THREE.Vector3(Math.cos(a) * rad, y, 31 + Math.sin(a) * rad));
+      const rad = 4.65 * (1 - t * 0.64);
+      const y = SIDEWALK_Y + 1.12 + Math.sin(t * Math.PI) * 2.85;
+      pts.push(new THREE.Vector3(Math.cos(a) * rad, y, fz + Math.sin(a) * rad));
     }
     const curve = new THREE.CatmullRomCurve3(pts);
-    const jet = new THREE.Mesh(new THREE.TubeGeometry(curve, 10, 0.08, 6, false), jetMat);
-    group.add(jet);
+    const jet = new THREE.Mesh(new THREE.TubeGeometry(curve, 10, 0.06, 6, false), jetMat);
+    plaza.add(jet);
   }
 
-  const peakCollar = new THREE.Mesh(new THREE.CylinderGeometry(0.65, 0.85, 0.55, 16), champagneGoldMat);
-  peakCollar.position.set(0, 9.1, 31);
-  const crystalPeak = new THREE.Mesh(new THREE.OctahedronGeometry(1.15, 0), fountainWaterMat);
+  const peakCollar = new THREE.Mesh(new THREE.CylinderGeometry(0.45, 0.60, 0.42, 14), champagneGoldMat);
+  peakCollar.position.set(0, SIDEWALK_Y + 6.85, fz);
+  const crystalPeak = new THREE.Mesh(new THREE.OctahedronGeometry(0.82, 0), fountainWaterMat);
   crystalPeak.scale.set(1.0, 1.75, 1.0);
-  crystalPeak.position.set(0, 10.9, 31);
+  crystalPeak.position.set(0, SIDEWALK_Y + 8.15, fz);
   crystalPeak.userData.dynamic = true;
-  group.add(peakCollar, crystalPeak);
+  plaza.add(peakCollar, crystalPeak);
 
   function update(_dt: number): void {
     const n = G.uNight.value;
     stoneMat.emissiveIntensity = 0.02 + n * 0.18;
-    atriumMat.emissiveIntensity = 0.06 + n * 1.18;
-    signMat.emissiveIntensity = 0.12 + n * 0.95;
+    signMat.emissiveIntensity = 0.14 + n * 1.05;
     crystalPeak.rotation.y += 0.015;
     jetMat.opacity = 0.45 + n * 0.3;
   }
@@ -951,12 +824,9 @@ export function buildBintangPavilion(
       if (o instanceof THREE.Mesh) o.geometry.dispose();
     });
     stoneMat.dispose();
-    if (travertineMap && travertineMap !== scans?.pavers.map) travertineMap.dispose();
     graniteMat.dispose();
     bronzeMat.dispose();
     champagneGoldMat.dispose();
-    atriumSet.dispose();
-    atriumMat.dispose();
     coveGlowMat.dispose();
     fountainWaterMat.dispose();
     jetMat.dispose();
@@ -967,8 +837,8 @@ export function buildBintangPavilion(
   return { group, update, dispose };
 }
 
-// Jalan Alor gateway arch: carved upturned eaves, stepped cross-beam brackets, granite plinths,
-// ribbed silk lanterns with gold caps & tassels on catenary cables, and warm hawker pools.
+// Jalan Alor gateway arch: carved upturned eaves, stepped cross-beam brackets, granite plinths
+// anchored on SIDEWALK_Y = 0.14 cleanly outside Jalan Alor asphalt, ribbed silk lanterns, and festoons.
 export function buildJalanAlorArch(
   _anchor: LandmarkAnchor,
   quality: QualityConfig,
@@ -976,7 +846,8 @@ export function buildJalanAlorArch(
 ): LandmarkBuildResult {
   const group = new THREE.Group();
   group.name = 'landmark-jalan-alor-arch';
-  group.position.set(-206, 0, 33);
+  // Positioned 14 m SW along Jalan Alor edge 1328 so both side pillars stand on open sidewalks (+2.75 m clear of road).
+  group.position.set(-217.8, 0, 42.3);
   group.rotation.y = Math.atan2(-131.2, 104.4);
 
   const castS = quality.shadows;
@@ -1028,99 +899,99 @@ export function buildJalanAlorArch(
     map: signTex,
     emissive: 0xffcc70,
     emissiveMap: signTex,
-    emissiveIntensity: 0.22 + G.uNight.value * 0.92,
+    emissiveIntensity: 0.22 + G.uNight.value * 1.05,
     roughness: 0.35,
     side: THREE.FrontSide,
   });
 
-  const span = 10.6;
+  const span = 9.0;
   for (const side of [-1, 1]) {
     const px = side * (span * 0.5);
-    const post = new THREE.Mesh(new THREE.CylinderGeometry(0.42, 0.5, 8.2, 12), redMat);
-    post.position.set(px, 4.1, 0);
+    const post = new THREE.Mesh(new THREE.CylinderGeometry(0.40, 0.48, 8.1, 12), redMat);
+    post.position.set(px, SIDEWALK_Y + 4.05, 0);
     post.castShadow = castS;
-    const base = new THREE.Mesh(scaledBox(1.38, 1.15, 1.38, 2), graniteMat);
-    base.position.set(px, 0.575, 0);
-    const baseCollar = new THREE.Mesh(new THREE.CylinderGeometry(0.55, 0.62, 0.32, 12), goldMat);
-    baseCollar.position.set(px, 1.25, 0);
+    const base = new THREE.Mesh(scaledBox(1.32, 1.12, 1.32, 2), graniteMat);
+    base.position.set(px, SIDEWALK_Y + 0.56, 0);
+    const baseCollar = new THREE.Mesh(new THREE.CylinderGeometry(0.52, 0.60, 0.30, 12), goldMat);
+    baseCollar.position.set(px, SIDEWALK_Y + 1.22, 0);
     // Decorative side eave caps above each pillar.
-    const capBeam = new THREE.Mesh(new THREE.BoxGeometry(2.6, 0.4, 1.8), roofDarkMat);
-    capBeam.position.set(px, 8.4, 0);
-    const capTrim = new THREE.Mesh(new THREE.BoxGeometry(2.8, 0.22, 1.9), goldMat);
-    capTrim.position.set(px, 8.65, 0);
+    const capBeam = new THREE.Mesh(new THREE.BoxGeometry(2.4, 0.38, 1.7), roofDarkMat);
+    capBeam.position.set(px, SIDEWALK_Y + 8.3, 0);
+    const capTrim = new THREE.Mesh(new THREE.BoxGeometry(2.6, 0.22, 1.8), goldMat);
+    capTrim.position.set(px, SIDEWALK_Y + 8.55, 0);
     group.add(post, base, baseCollar, capBeam, capTrim);
   }
 
   // Primary & upper lintels with carved dougong-style stepped brackets underneath.
-  const lowerBeam = new THREE.Mesh(new THREE.BoxGeometry(span + 2.6, 0.72, 0.88), redMat);
-  lowerBeam.position.set(0, 7.1, 0);
+  const lowerBeam = new THREE.Mesh(new THREE.BoxGeometry(span + 2.4, 0.72, 0.88), redMat);
+  lowerBeam.position.set(0, SIDEWALK_Y + 7.05, 0);
   lowerBeam.castShadow = castDetail;
-  const upperBeam = new THREE.Mesh(new THREE.BoxGeometry(span + 3.8, 0.56, 1.15), redMat);
-  upperBeam.position.set(0, 8.05, 0);
+  const upperBeam = new THREE.Mesh(new THREE.BoxGeometry(span + 3.6, 0.56, 1.15), redMat);
+  upperBeam.position.set(0, SIDEWALK_Y + 8.0, 0);
   group.add(lowerBeam, upperBeam);
 
-  for (let i = -4; i <= 4; i++) {
+  for (let i = -3; i <= 3; i++) {
     const bracket = new THREE.Mesh(new THREE.BoxGeometry(0.35, 0.44, 0.92), goldMat);
-    bracket.position.set(i * 1.35, 7.68, 0);
+    bracket.position.set(i * 1.35, SIDEWALK_Y + 7.62, 0);
     group.add(bracket);
   }
 
   // Sculpted curved upturned ceremonial roof profile sitting flush on the upper beam.
   const roofShape = new THREE.Shape();
-  const halfR = span * 0.5 + 2.7;
-  roofShape.moveTo(-halfR, 8.58);
-  roofShape.quadraticCurveTo(-halfR * 0.72, 8.15, -halfR * 0.36, 8.95);
-  roofShape.lineTo(0, 9.85);
-  roofShape.lineTo(halfR * 0.36, 8.95);
-  roofShape.quadraticCurveTo(halfR * 0.72, 8.15, halfR, 8.58);
-  roofShape.lineTo(halfR, 8.98);
-  roofShape.quadraticCurveTo(halfR * 0.68, 8.65, halfR * 0.32, 9.45);
-  roofShape.lineTo(0, 10.35);
-  roofShape.lineTo(-halfR * 0.32, 9.45);
-  roofShape.quadraticCurveTo(-halfR * 0.68, 8.65, -halfR, 8.98);
+  const halfR = span * 0.5 + 2.5;
+  roofShape.moveTo(-halfR, SIDEWALK_Y + 8.52);
+  roofShape.quadraticCurveTo(-halfR * 0.72, SIDEWALK_Y + 8.10, -halfR * 0.36, SIDEWALK_Y + 8.90);
+  roofShape.lineTo(0, SIDEWALK_Y + 9.80);
+  roofShape.lineTo(halfR * 0.36, SIDEWALK_Y + 8.90);
+  roofShape.quadraticCurveTo(halfR * 0.72, SIDEWALK_Y + 8.10, halfR, SIDEWALK_Y + 8.52);
+  roofShape.lineTo(halfR, SIDEWALK_Y + 8.92);
+  roofShape.quadraticCurveTo(halfR * 0.68, SIDEWALK_Y + 8.60, halfR * 0.32, SIDEWALK_Y + 9.40);
+  roofShape.lineTo(0, SIDEWALK_Y + 10.30);
+  roofShape.lineTo(-halfR * 0.32, SIDEWALK_Y + 9.40);
+  roofShape.quadraticCurveTo(-halfR * 0.68, SIDEWALK_Y + 8.60, -halfR, SIDEWALK_Y + 8.92);
   roofShape.closePath();
 
-  const roofGeo = new THREE.ExtrudeGeometry(roofShape, { depth: 2.35, bevelEnabled: false });
-  roofGeo.translate(0, 0, -1.175);
+  const roofGeo = new THREE.ExtrudeGeometry(roofShape, { depth: 2.30, bevelEnabled: false });
+  roofGeo.translate(0, 0, -1.15);
   const roofMesh = new THREE.Mesh(roofGeo, roofDarkMat);
   roofMesh.castShadow = castDetail;
   const ridgeOrb = new THREE.Mesh(new THREE.SphereGeometry(0.42, 12, 10), goldMat);
-  ridgeOrb.position.set(0, 10.65, 0);
+  ridgeOrb.position.set(0, SIDEWALK_Y + 10.60, 0);
   const leftTip = new THREE.Mesh(new THREE.ConeGeometry(0.28, 0.85, 8), goldMat);
-  leftTip.position.set(-halfR + 0.1, 9.3, 0);
+  leftTip.position.set(-halfR + 0.1, SIDEWALK_Y + 9.25, 0);
   leftTip.rotation.z = 0.42;
   const rightTip = leftTip.clone();
   rightTip.position.x = halfR - 0.1;
   rightTip.rotation.z = -0.42;
   group.add(roofMesh, ridgeOrb, leftTip, rightTip);
 
-  // Paired opposing single-sided plaques mounted cleanly proud of lintel brackets (zero poke-through).
-  const signBackFrame = new THREE.Mesh(new THREE.BoxGeometry(8.1, 2.7, 0.18), goldMat);
-  signBackFrame.position.set(0, 7.15, 0.62);
-  const sign = new THREE.Mesh(new THREE.PlaneGeometry(7.8, 2.45), signMat);
-  sign.position.set(0, 7.15, 0.74);
+  // Paired opposing single-sided plaques mounted cleanly proud of lintel brackets.
+  const signBackFrame = new THREE.Mesh(new THREE.BoxGeometry(7.6, 2.55, 0.18), goldMat);
+  signBackFrame.position.set(0, SIDEWALK_Y + 7.1, 0.62);
+  const sign = new THREE.Mesh(new THREE.PlaneGeometry(7.3, 2.32), signMat);
+  sign.position.set(0, SIDEWALK_Y + 7.1, 0.74);
   const signBackFrame2 = signBackFrame.clone();
   signBackFrame2.position.z = -0.62;
-  const signBack = new THREE.Mesh(new THREE.PlaneGeometry(7.8, 2.45), signMat);
-  signBack.position.set(0, 7.15, -0.74);
+  const signBack = new THREE.Mesh(new THREE.PlaneGeometry(7.3, 2.32), signMat);
+  signBack.position.set(0, SIDEWALK_Y + 7.1, -0.74);
   signBack.rotation.y = Math.PI;
   group.add(signBackFrame, sign, signBackFrame2, signBack);
 
   // Ribbed red silk lanterns with gold caps and tassels hanging under the archway.
-  const lanternGeo = new THREE.SphereGeometry(0.45, 10, 8);
-  const capGeo = new THREE.CylinderGeometry(0.18, 0.22, 0.14, 8);
-  const tasselGeo = new THREE.CylinderGeometry(0.04, 0.08, 0.36, 6);
-  for (let i = -3; i <= 3; i++) {
+  const lanternGeo = new THREE.SphereGeometry(0.42, 10, 8);
+  const capGeo = new THREE.CylinderGeometry(0.17, 0.21, 0.14, 8);
+  const tasselGeo = new THREE.CylinderGeometry(0.04, 0.08, 0.34, 6);
+  for (let i = -2; i <= 2; i++) {
     const lx = i * 1.45;
     const l = new THREE.Mesh(lanternGeo, lanternMat);
     l.scale.set(1.0, 1.24, 1.0);
-    l.position.set(lx, 6.08, 0.15);
+    l.position.set(lx, SIDEWALK_Y + 6.02, 0.15);
     const topCap = new THREE.Mesh(capGeo, goldMat);
-    topCap.position.set(lx, 6.62, 0.15);
+    topCap.position.set(lx, SIDEWALK_Y + 6.54, 0.15);
     const botCap = new THREE.Mesh(capGeo, goldMat);
-    botCap.position.set(lx, 5.54, 0.15);
+    botCap.position.set(lx, SIDEWALK_Y + 5.50, 0.15);
     const tassel = new THREE.Mesh(tasselGeo, goldMat);
-    tassel.position.set(lx, 5.30, 0.15);
+    tassel.position.set(lx, SIDEWALK_Y + 5.26, 0.15);
     group.add(l, topCap, botCap, tassel);
   }
 
@@ -1142,18 +1013,18 @@ export function buildJalanAlorArch(
   const festoonGeo = new THREE.SphereGeometry(0.14, 6, 6);
   const festoonPositions: Array<[number, number, number]> = [];
   for (let row = 0; row < 8; row++) {
-    const rz = -12 + row * 9.5;
+    const rz = -6 + row * 9.5;
     const segs = 12;
     for (let s = 0; s < segs; s++) {
       const t0 = (s / segs) * 2 - 1;
       const t1 = ((s + 1) / segs) * 2 - 1;
       const y0 = 5.65 - Math.cos(t0 * Math.PI * 0.5) * 0.72;
       const y1 = 5.65 - Math.cos(t1 * Math.PI * 0.5) * 0.72;
-      cablePts.push(t0 * 5.2, y0, rz, t1 * 5.2, y1, rz);
+      cablePts.push(t0 * 4.5, y0, rz, t1 * 4.5, y1, rz);
     }
     for (let k = -4; k <= 4; k++) {
       const t = k / 4;
-      const rx = t * 5.2;
+      const rx = t * 4.5;
       const ry = 5.52 - Math.cos(t * Math.PI * 0.5) * 0.72;
       festoonPositions.push([rx, ry, rz]);
     }
@@ -1212,10 +1083,10 @@ export function buildJalanAlorArch(
   });
   if (quality.tier !== 'low') {
     const steamSpots: Array<[number, number]> = [
-      [-3.8, -8],
-      [3.9, 6],
-      [-3.7, 20],
-      [3.8, 34],
+      [-3.6, 2],
+      [3.7, 14],
+      [-3.5, 28],
+      [3.6, 42],
     ];
     for (const [sx, sz] of steamSpots) {
       const plume = new THREE.Mesh(new THREE.PlaneGeometry(2.6, 4.2), steamMat);
@@ -1230,7 +1101,7 @@ export function buildJalanAlorArch(
     redMat.emissiveIntensity = 0.06 + n * 0.52;
     goldMat.emissiveIntensity = 0.12 + n * 0.72;
     lanternMat.emissiveIntensity = 0.28 + n * 1.45;
-    signMat.emissiveIntensity = 0.16 + n * 0.98;
+    signMat.emissiveIntensity = 0.16 + n * 1.05;
     for (const pl of pools) {
       pl.intensity = n > 0.05 ? 25 + n * 165 : 0;
     }
@@ -1238,7 +1109,12 @@ export function buildJalanAlorArch(
 
   function dispose(): void {
     group.traverse((o) => {
-      if (o instanceof THREE.Mesh || o instanceof THREE.LineSegments) o.geometry.dispose();
+      if (o instanceof THREE.InstancedMesh) {
+        o.geometry.dispose();
+        o.dispose();
+      } else if (o instanceof THREE.Mesh || o instanceof THREE.LineSegments) {
+        o.geometry.dispose();
+      }
     });
     redMat.dispose();
     goldMat.dispose();

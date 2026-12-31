@@ -163,7 +163,7 @@ async function main() {
   const report = { backend, shots: [], checks: {}, failures: [] };
 
   try {
-    // 1. Desktop High (1440x900) starting at default 16:30 golden tropical afternoon.
+    // 1. Desktop High (1440x900) starting at default 15:45 crisp tropical afternoon.
     const dCtx = await browser.newContext({ viewport: { width: 1440, height: 900 }, deviceScaleFactor: 1 });
     const dPage = await dCtx.newPage();
     dPage.on('pageerror', (e) => errors.push(`desktop pageerror: ${e.message}`));
@@ -189,7 +189,7 @@ async function main() {
       report.failures.push(`Closing Bengkel opened from title returned "${modeAfterClose}" instead of "title"`);
     }
 
-    // Start riding in 16:30 golden afternoon.
+    // Start riding at the new Jalan Bukit Bintang boulevard spawn (15:45 afternoon).
     await dPage.click('.rkl-title-card .rkl-btn-primary');
     await waitFrames(dPage, 6);
     await checkHudOverlaps(dPage, 'desktop', report);
@@ -241,7 +241,7 @@ async function main() {
       report.failures.push('Menu drawer did not close on outside click');
     }
 
-    // Verify weather toggle from default 16:30 advances to 18:45 Golden Dusk without skipping.
+    // Capture Jalan Bukit Bintang boulevard spawn at 15:45 afternoon facing SW toward Cube 10 and Monorail.
     await runShot(dPage, outDir, '02-bb-ride-day.png', DESKTOP_MAX_CALLS, DESKTOP_MAX_TRIS, report);
 
     // Automated ride with throttle + wheelie/superman + first-person cockpit.
@@ -262,22 +262,46 @@ async function main() {
       report.failures.push(`Expected positive speed in first-person shot, got ${fpStats.kmh}`);
     }
 
+    // Golden Dusk (18:45) along Jalan Bukit Bintang facing SW toward Cube 10 LED screen and crossing bloom.
+    await dPage.evaluate(() => {
+      window.__game.setView('chase');
+      window.__game.teleport(68, -68, -0.90);
+      window.__game.setHour(18.75);
+      window.__game.setRain(0);
+      window.__game.sim(0.6);
+    });
+    // Allow the wall-clock 1.6 s wheelie combo toast from shot 03 to expire cleanly before snapping dusk.
+    await dPage.waitForTimeout(1800);
+    await runShot(dPage, outDir, '03b-bb-dusk-bloom.png', DESKTOP_MAX_CALLS, DESKTOP_MAX_TRIS, report);
+
     // Night + Monsoon Rain (21:00) at Bukit Bintang chase view.
     await dPage.evaluate(() => {
       window.__game.setView('chase');
-      window.__game.teleport(-6, -6, 0.78);
+      window.__game.teleport(44, -44, -0.90);
       window.__game.setHour(21.0);
       window.__game.setRain(1.0);
       window.__game.sim(0.6);
     });
     await runShot(dPage, outDir, '04-bb-night-rain.png', DESKTOP_MAX_CALLS, DESKTOP_MAX_TRIS, report);
 
-    // KLCC skyline view in golden 16:30 afternoon facing Twin Towers.
+    // Closeup Mamak / Shopfront shot at 18:45 Dusk offset laterally so uncle, balang air & Oyen stay unobstructed.
+    await dPage.evaluate(() => {
+      window.__game.setView('chase');
+      window.__game.setRain(0);
+      window.__game.setHour(18.75);
+      const sx = -64.8;
+      const sz = -40.8;
+      window.__game.teleport(sx, sz, Math.atan2(-71.8 - sx, -33.2 - sz));
+      window.__game.sim(0.6);
+    });
+    await runShot(dPage, outDir, '04b-mamak-shopfront.png', DESKTOP_MAX_CALLS, DESKTOP_MAX_TRIS, report);
+
+    // KLCC skyline view in crisp 15:45 afternoon from Jalan Yap Kwan Seng NW corridor facing broadside SE toward Twin Towers + Suria KLCC + Maxis.
     await dPage.evaluate(() => {
       window.__game.setRain(0);
-      window.__game.setHour(16.5);
-      const tx = -103.2;
-      const tz = -1407.2;
+      window.__game.setHour(15.75);
+      const tx = -73.7;
+      const tz = -1475.9;
       window.__game.teleport(tx, tz, Math.atan2(33.3 - tx, -1249.5 - tz));
       window.__game.sim(0.6);
     });
@@ -356,7 +380,7 @@ async function main() {
     await runShot(dPage, outDir, '06-bengkel-turntable.png', DESKTOP_MAX_CALLS, DESKTOP_MAX_TRIS, report);
     await dCtx.close();
 
-    // 2. Mobile Portrait (390x844, q=low, default 16:30 afternoon, touch enabled)
+    // 2. Mobile Portrait (390x844, q=low, default 15:45 afternoon, touch enabled)
     const mpCtx = await browser.newContext({
       viewport: { width: 390, height: 844 },
       deviceScaleFactor: 2,
@@ -370,6 +394,7 @@ async function main() {
     });
     await mpPage.goto(`${baseUrl}/?free&q=low&mute`, { waitUntil: 'domcontentloaded', timeout: 45000 });
     await mpPage.waitForFunction(() => Boolean(window.__game && window.__game.ready), { timeout: 45000 });
+    await mpPage.waitForFunction(() => !document.getElementById('loading-screen'), { timeout: 10000 });
     await mpPage.evaluate(() => window.__game.sim(0.5));
     const portraitTouchVisible = await mpPage.evaluate(() => {
       const el = document.querySelector('.rkl-touch');
@@ -395,6 +420,7 @@ async function main() {
     });
     await mlPage.goto(`${baseUrl}/?free&q=low&hour=21&rain=1&mute`, { waitUntil: 'domcontentloaded', timeout: 45000 });
     await mlPage.waitForFunction(() => Boolean(window.__game && window.__game.ready), { timeout: 45000 });
+    await mlPage.waitForFunction(() => !document.getElementById('loading-screen'), { timeout: 10000 });
     await mlPage.evaluate(() => window.__game.sim(0.5));
     const landscapeTouchVisible = await mlPage.evaluate(() => {
       const el = document.querySelector('.rkl-touch');

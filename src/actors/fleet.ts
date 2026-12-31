@@ -1,5 +1,11 @@
 import * as THREE from 'three';
+import { G } from '../core/shared.ts';
 import type { QualityConfig, TrafficCar } from '../core/types.ts';
+import {
+  createVehiclePbrMaterial,
+  loadVehicleAsset,
+  type VehicleAssetKey,
+} from './vehicle_models.ts';
 
 export type VehicleKind = TrafficCar['kind'];
 
@@ -40,6 +46,9 @@ interface Capacity {
   glow: number;
   polisDecal: number;
   tapauDecal: number;
+  shadow: number;
+  halo: number;
+  plate: number;
 }
 
 const GLASS_COLOR = new THREE.Color(0x0d1b2c);
@@ -58,15 +67,23 @@ const PEARL_WHITE = new THREE.Color(0xe8ecf0);
 const HELMET_DARK = new THREE.Color(0x28303d);
 const SHIRT_COLORS = [0x334d68, 0x9c553b, 0x2f6d67, 0xbfc6cf, 0x574c66, 0x3b414c];
 
-const HEADLIGHT_COLOR = new THREE.Color(0xfff1cf);
-const DRL_COLOR = new THREE.Color(0xeef6ff);
+const PLATE_BACK = new THREE.Color(0x0c0e12);
+const PLATE_TEXT = new THREE.Color(0xf2f5f9);
+// HDR bloom-ready emissive intensities (> 1.0 triggers desktop UnrealBloomPass cleanly in one draw call).
+const HEADLIGHT_COLOR = new THREE.Color(0xfff1cf).multiplyScalar(1.85);
+const DRL_COLOR = new THREE.Color(0xeef6ff).multiplyScalar(1.25);
 const TAILLIGHT_DIM = new THREE.Color(0x78141c);
-const TAILLIGHT_BRAKE = new THREE.Color(0xff252e);
-const SIREN_RED_ON = new THREE.Color(0xff1c24);
+const TAILLIGHT_BRAKE = new THREE.Color(0xff252e).multiplyScalar(1.95);
+const SIREN_RED_ON = new THREE.Color(0xff1c24).multiplyScalar(2.4);
 const SIREN_RED_OFF = new THREE.Color(0x4a0f14);
-const SIREN_BLUE_ON = new THREE.Color(0x1d78ff);
+const SIREN_BLUE_ON = new THREE.Color(0x1d78ff).multiplyScalar(2.4);
 const SIREN_BLUE_OFF = new THREE.Color(0x0f254f);
-const AMBER_SIGN = new THREE.Color(0xffbe3b);
+const AMBER_SIGN = new THREE.Color(0xffbe3b).multiplyScalar(1.35);
+// Soft SDR colors for mobile additive night glow halo sprites.
+const HALO_HEADLIGHT = new THREE.Color(0xffe9be);
+const HALO_TAIL = new THREE.Color(0xff2a35);
+const HALO_SIREN_RED = new THREE.Color(0xff2228);
+const HALO_SIREN_BLUE = new THREE.Color(0x2482ff);
 
 // Desaturates overly bright toy-like colors into authentic metallic Malaysian paint tones.
 function groundVehicleColor(kind: VehicleKind, hex: number, out: THREE.Color): THREE.Color {
@@ -504,8 +521,80 @@ function makeDecalTexture(label: string, bg: string, fg: string, accent: string)
   return tex;
 }
 
-// Instanced KL fleet rendering all 9 contoured silhouettes, Polis & Tapau markings in exactly 14 draw calls.
+// Soft dark radial ground contact shadow texture grounding every fleet vehicle on asphalt.
+function makeFleetShadowTexture(): THREE.CanvasTexture | null {
+  if (typeof document === 'undefined') return null;
+  const canvas = document.createElement('canvas');
+  canvas.width = 64;
+  canvas.height = 64;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return null;
+
+  const grad = ctx.createRadialGradient(32, 32, 5, 32, 32, 31);
+  grad.addColorStop(0.0, 'rgba(4, 6, 10, 0.92)');
+  grad.addColorStop(0.55, 'rgba(4, 6, 10, 0.65)');
+  grad.addColorStop(0.84, 'rgba(4, 6, 10, 0.18)');
+  grad.addColorStop(1.0, 'rgba(4, 6, 10, 0.0)');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, 64, 64);
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.needsUpdate = true;
+  return tex;
+}
+
+// Soft radial additive glow sprite texture for mobile dusk/night headlight and taillight halos.
+function makeGlowHaloTexture(): THREE.CanvasTexture | null {
+  if (typeof document === 'undefined') return null;
+  const canvas = document.createElement('canvas');
+  canvas.width = 64;
+  canvas.height = 64;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return null;
+
+  const grad = ctx.createRadialGradient(32, 32, 2, 32, 32, 31);
+  grad.addColorStop(0.0, 'rgba(255, 255, 255, 1.0)');
+  grad.addColorStop(0.35, 'rgba(255, 255, 255, 0.55)');
+  grad.addColorStop(0.70, 'rgba(255, 255, 255, 0.14)');
+  grad.addColorStop(1.0, 'rgba(255, 255, 255, 0.0)');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, 64, 64);
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.needsUpdate = true;
+  return tex;
+}
+
+// Crisp black-and-white Malaysian rear license plate canvas texture for desktop high tier.
+function makePlateTexture(): THREE.CanvasTexture | null {
+  if (typeof document === 'undefined') return null;
+  const canvas = document.createElement('canvas');
+  canvas.width = 192;
+  canvas.height = 64;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return null;
+
+  ctx.fillStyle = '#0c0e12';
+  ctx.fillRect(0, 0, 192, 64);
+  ctx.strokeStyle = '#cbd2dc';
+  ctx.lineWidth = 4;
+  ctx.strokeRect(3, 3, 186, 58);
+
+  ctx.fillStyle = '#f5f7fa';
+  ctx.font = 'bold 34px system-ui, -apple-system, sans-serif';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText('WKL 8821', 96, 33);
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.needsUpdate = true;
+  return tex;
+}
+
+// Instanced KL fleet rendering all 9 contoured silhouettes, ground shadows, plates, and night halos.
 export function createFleetRenderer(scene: THREE.Scene, quality: QualityConfig): FleetRenderer {
+  const isLow = quality.tier === 'low';
   const maxCars = Math.max(24, quality.trafficCap + 16);
   const mpvCap = Math.max(12, Math.ceil(maxCars * 0.3));
   const bikeCap = maxCars;
@@ -518,24 +607,27 @@ export function createFleetRenderer(scene: THREE.Scene, quality: QualityConfig):
     bike: bikeCap,
     wheel: maxCars * 4,
     glass: maxCars * 6,
-    trim: maxCars * 14,
+    trim: maxCars * 16,
     roundTrim: maxCars * 7,
     rider: maxCars,
     glow: maxCars * 8,
     polisDecal: mpvCap * 5 + bikeCap * 2,
     tapauDecal: Math.max(32, maxCars * 2),
+    shadow: maxCars,
+    halo: isLow ? maxCars * 6 : 0,
+    plate: isLow ? 0 : maxCars,
   };
 
   const group = new THREE.Group();
   group.name = 'kl_fleet';
   scene.add(group);
 
-  // Glossy metallic automotive finish catching scene.environment sky and sunset reflections.
+  // Glossy metallic automotive clearcoat finish catching scene.environment sky and sunset reflections.
   const bodyMat = new THREE.MeshStandardMaterial({
     color: 0xffffff,
-    roughness: 0.16,
-    metalness: 0.42,
-    envMapIntensity: 1.45,
+    roughness: 0.15,
+    metalness: 0.45,
+    envMapIntensity: 1.5,
   });
   const wheelMat = new THREE.MeshStandardMaterial({
     vertexColors: true,
@@ -543,12 +635,12 @@ export function createFleetRenderer(scene: THREE.Scene, quality: QualityConfig):
     metalness: 0.24,
     envMapIntensity: 1.0,
   });
-  // Crisp dark tinted automotive greenhouse glass.
+  // Crisp reflective dark tinted automotive greenhouse glass.
   const glassMat = new THREE.MeshStandardMaterial({
     color: GLASS_COLOR,
-    roughness: 0.08,
-    metalness: 0.78,
-    envMapIntensity: 1.25,
+    roughness: 0.06,
+    metalness: 0.82,
+    envMapIntensity: 1.55,
   });
   const trimMat = new THREE.MeshStandardMaterial({
     color: 0xffffff,
@@ -562,9 +654,44 @@ export function createFleetRenderer(scene: THREE.Scene, quality: QualityConfig):
     roughness: 0.78,
     metalness: 0.05,
   });
+  // Tone-mapping disabled so HDR linear instance colors > 1.0 feed desktop bloom cleanly.
   const glowMat = new THREE.MeshBasicMaterial({
     color: 0xffffff,
+    toneMapped: false,
   });
+
+  const shadowTex = makeFleetShadowTexture();
+  const shadowMat = new THREE.MeshBasicMaterial({
+    color: 0x05070a,
+    transparent: true,
+    opacity: shadowTex ? 0.80 : 0.42,
+    depthWrite: false,
+    polygonOffset: true,
+    polygonOffsetFactor: -2,
+    polygonOffsetUnits: -2,
+  });
+  if (shadowTex) shadowMat.map = shadowTex;
+
+  const haloTex = isLow ? makeGlowHaloTexture() : null;
+  const haloMat = isLow
+    ? new THREE.MeshBasicMaterial({
+        color: 0xffffff,
+        transparent: true,
+        opacity: 0.5,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+        side: THREE.DoubleSide,
+      })
+    : null;
+  if (haloMat && haloTex) haloMat.map = haloTex;
+
+  const plateTex = !isLow ? makePlateTexture() : null;
+  const plateDecalMat = !isLow
+    ? new THREE.MeshBasicMaterial({
+        color: 0xffffff,
+      })
+    : null;
+  if (plateDecalMat && plateTex) plateDecalMat.map = plateTex;
 
   const polisTex = makeDecalTexture('POLIS', '#0c3d91', '#ffffff', '#e6edf8');
   const tapauTex = makeDecalTexture('TAPAU', '#0f8a5f', '#ffffff', '#d8f5e5');
@@ -589,6 +716,8 @@ export function createFleetRenderer(scene: THREE.Scene, quality: QualityConfig):
   const roundGeo = new THREE.SphereGeometry(0.5, 14, 10);
   const riderGeo = buildSeatedRiderGeo();
   const decalPlane = new THREE.PlaneGeometry(1, 1);
+  const shadowGeo = new THREE.PlaneGeometry(1, 1);
+  shadowGeo.rotateX(-Math.PI * 0.5);
 
   const makeInst = (geo: THREE.BufferGeometry, mat: THREE.Material, count: number, shadow: boolean) => {
     const mesh = new THREE.InstancedMesh(geo, mat, count);
@@ -602,13 +731,56 @@ export function createFleetRenderer(scene: THREE.Scene, quality: QualityConfig):
     return mesh;
   };
 
-  // Exactly 14 draw calls worst-case across all 9 Malaysian vehicle silhouettes.
+  // Batched instanced fleet meshes + 1 contact shadow batch + 1 optional low-tier night halo or high-tier plate batch.
   const myviMesh = makeInst(myviGeo, bodyMat, cap.myvi, true);
   const sagaMesh = makeInst(sagaGeo, bodyMat, cap.saga, true);
   const vanMesh = makeInst(vanGeo, bodyMat, cap.van, true);
   const busMesh = makeInst(busGeo, bodyMat, cap.bus, true);
   const mpvMesh = makeInst(mpvGeo, bodyMat, cap.mpv, true);
   const bikeMesh = makeInst(bikeGeo, bodyMat, cap.bike, true);
+
+  // Swap procedural silhouettes to real 1:1 Malaysian GLB models once fetched in browser.
+  let disposed = false;
+  const glbLoaded = {
+    myvi: false,
+    saga: false,
+    van: false,
+    bus: false,
+    mpv: false,
+    bike: false,
+  };
+  const glbMaterials: THREE.MeshStandardMaterial[] = [];
+
+  function bindGlbSlot(
+    mesh: THREE.InstancedMesh,
+    assetKey: VehicleAssetKey,
+    slot: keyof typeof glbLoaded,
+    mode: 'instanced' | 'fixed',
+    halfWidth: number,
+    wheelMaskMaxY = 0.56,
+  ): void {
+    void loadVehicleAsset(assetKey, isLow).then((asset) => {
+      if (!asset || disposed) return;
+      const handle = createVehiclePbrMaterial(asset.map, {
+        mode,
+        halfWidth,
+        wheelMaskMaxY,
+        roughness: assetKey === 'kl_bus' ? 0.34 : 0.22,
+        metalness: assetKey === 'kl_bus' ? 0.18 : 0.36,
+      });
+      glbMaterials.push(handle.material);
+      mesh.geometry = asset.geometry;
+      mesh.material = handle.material;
+      glbLoaded[slot] = true;
+    });
+  }
+
+  bindGlbSlot(myviMesh, 'myvi', 'myvi', 'instanced', 0.90, 0.54);
+  bindGlbSlot(sagaMesh, 'saga', 'saga', 'instanced', 0.88, 0.54);
+  bindGlbSlot(vanMesh, 'vellfire', 'van', 'instanced', 1.01, 0.62);
+  bindGlbSlot(busMesh, 'kl_bus', 'bus', 'fixed', 1.24, 0.72);
+  bindGlbSlot(mpvMesh, 'saga', 'mpv', 'instanced', 0.88, 0.54);
+  bindGlbSlot(bikeMesh, 'ex5', 'bike', 'instanced', 0.34, 0.44);
   const wheelMesh = makeInst(wheelGeo, wheelMat, cap.wheel, false);
   const glassMesh = makeInst(plateGeo, glassMat, cap.glass, false);
   const trimMesh = makeInst(unitBox, trimMat, cap.trim, false);
@@ -617,8 +789,14 @@ export function createFleetRenderer(scene: THREE.Scene, quality: QualityConfig):
   const glowMesh = makeInst(plateGeo, glowMat, cap.glow, false);
   const polisDecalMesh = makeInst(decalPlane, polisDecalMat, cap.polisDecal, false);
   const tapauDecalMesh = makeInst(decalPlane, tapauDecalMat, cap.tapauDecal, false);
+  const shadowMesh = makeInst(shadowGeo, shadowMat, cap.shadow, false);
+  shadowMesh.name = 'kl_fleet_shadows';
+  const haloMesh = haloMat ? makeInst(decalPlane, haloMat, cap.halo, false) : null;
+  if (haloMesh) haloMesh.name = 'kl_fleet_halos';
+  const plateDecalMesh = plateDecalMat ? makeInst(decalPlane, plateDecalMat, cap.plate, false) : null;
+  if (plateDecalMesh) plateDecalMesh.name = 'kl_fleet_plates';
 
-  const allMeshes = [
+  const allMeshes: THREE.InstancedMesh[] = [
     myviMesh,
     sagaMesh,
     vanMesh,
@@ -633,7 +811,10 @@ export function createFleetRenderer(scene: THREE.Scene, quality: QualityConfig):
     glowMesh,
     polisDecalMesh,
     tapauDecalMesh,
+    shadowMesh,
   ];
+  if (haloMesh) allMeshes.push(haloMesh);
+  if (plateDecalMesh) allMeshes.push(plateDecalMesh);
 
   const mCar = new THREE.Matrix4();
   const mLocal = new THREE.Matrix4();
@@ -662,6 +843,10 @@ export function createFleetRenderer(scene: THREE.Scene, quality: QualityConfig):
   let cGlow = 0;
   let cPolisDecal = 0;
   let cTapauDecal = 0;
+  let cShadow = 0;
+  let cHalo = 0;
+  let cPlate = 0;
+  let emitHalos = false;
 
   function pushPart(
     mesh: THREE.InstancedMesh,
@@ -774,6 +959,15 @@ export function createFleetRenderer(scene: THREE.Scene, quality: QualityConfig):
     cRound = pushPart(roundTrimMesh, cRound, cap.roundTrim, -(halfW + 0.06), y, z, 0.14, 0.09, 0.16, DARK_TRIM);
   }
 
+  function pushRearPlate(y: number, rearZ: number, w = 0.48, h = 0.13): void {
+    if (plateDecalMesh) {
+      cPlate = pushPart(plateDecalMesh, cPlate, cap.plate, 0, y, rearZ, w, h, 1, undefined, 0, Math.PI);
+    } else {
+      cTrim = pushPart(trimMesh, cTrim, cap.trim, 0, y, rearZ + 0.01, w, h, 0.02, PLATE_BACK);
+      cTrim = pushPart(trimMesh, cTrim, cap.trim, 0, y, rearZ - 0.004, w * 0.78, h * 0.36, 0.012, PLATE_TEXT);
+    }
+  }
+
   function pushHeadAndTailLights(halfW: number, frontZ: number, rearZ: number, y: number, brake: boolean, drl = true): void {
     const lx = halfW * 0.68;
     cGlow = pushPart(glowMesh, cGlow, cap.glow, lx, y, frontZ, 0.28, 0.11, 0.06, HEADLIGHT_COLOR);
@@ -785,6 +979,14 @@ export function createFleetRenderer(scene: THREE.Scene, quality: QualityConfig):
     const tailCol = brake ? TAILLIGHT_BRAKE : TAILLIGHT_DIM;
     cGlow = pushPart(glowMesh, cGlow, cap.glow, lx, y + 0.05, rearZ, 0.34, 0.12, 0.06, tailCol);
     cGlow = pushPart(glowMesh, cGlow, cap.glow, -lx, y + 0.05, rearZ, 0.34, 0.12, 0.06, tailCol);
+
+    if (emitHalos && haloMesh) {
+      cHalo = pushPart(haloMesh, cHalo, cap.halo, lx, y, frontZ + 0.04, 0.64, 0.44, 1, HALO_HEADLIGHT);
+      cHalo = pushPart(haloMesh, cHalo, cap.halo, -lx, y, frontZ + 0.04, 0.64, 0.44, 1, HALO_HEADLIGHT);
+      const tailScale = brake ? 1.35 : 0.85;
+      cHalo = pushPart(haloMesh, cHalo, cap.halo, lx, y + 0.05, rearZ - 0.04, 0.62 * tailScale, 0.42 * tailScale, 1, HALO_TAIL, 0, Math.PI);
+      cHalo = pushPart(haloMesh, cHalo, cap.halo, -lx, y + 0.05, rearZ - 0.04, 0.62 * tailScale, 0.42 * tailScale, 1, HALO_TAIL, 0, Math.PI);
+    }
   }
 
   function sync(vehicles: FleetVehicle[], time: number): void {
@@ -802,6 +1004,15 @@ export function createFleetRenderer(scene: THREE.Scene, quality: QualityConfig):
     cGlow = 0;
     cPolisDecal = 0;
     cTapauDecal = 0;
+    cShadow = 0;
+    cHalo = 0;
+    cPlate = 0;
+
+    const nightVal = G.uNight.value;
+    emitHalos = Boolean(haloMesh && nightVal > 0.15);
+    if (haloMat && emitHalos) {
+      haloMat.opacity = Math.min(0.68, (nightVal - 0.15) * 0.85);
+    }
 
     const sirenPhase = Math.floor(time * 8) % 2 === 0;
 
@@ -814,24 +1025,55 @@ export function createFleetRenderer(scene: THREE.Scene, quality: QualityConfig):
       const spin = v.wheelSpin ?? 0;
       const brake = Boolean(v.brake);
 
+      // Soft radial dark ground contact shadow quad placed at y = v.y + 0.028 m under every vehicle.
+      cShadow = pushPart(
+        shadowMesh,
+        cShadow,
+        cap.shadow,
+        0,
+        0.028,
+        0,
+        Math.max(0.35, v.halfW) * 2.25,
+        1,
+        Math.max(0.85, v.halfL) * 2.15,
+      );
+
       if (v.kind === 'myvi') {
         if (cMyvi < cap.myvi) {
           myviMesh.setMatrixAt(cMyvi, mCar);
           myviMesh.setColorAt(cMyvi, cTmp);
           cMyvi++;
         }
-        pushWheelWithWell(0.76, 0.31, 1.24, 0.31, 0.21, spin);
-        pushWheelWithWell(-0.76, 0.31, 1.24, 0.31, 0.21, spin);
-        pushWheelWithWell(0.76, 0.31, -1.24, 0.31, 0.21, spin);
-        pushWheelWithWell(-0.76, 0.31, -1.24, 0.31, 0.21, spin);
-        pushSlopeGlass(0.40, 1.44, 1.04, 0.95, 1.28, MYVI_BEVEL + 0.012);
-        pushSlopeGlass(-1.68, 0.98, -1.24, 1.43, 1.24, MYVI_BEVEL + 0.012);
-        pushSideWindows(0.86, 0.92, 1.52, 0.13, 0.98, 1.40, -0.34, 1.88, -0.26);
-        cTrim = pushPart(trimMesh, cTrim, cap.trim, 0, 0.56, 1.88, 1.06, 0.20, 0.09, DARK_TRIM);
-        cTrim = pushPart(trimMesh, cTrim, cap.trim, 0, 0.38, 1.86, 1.28, 0.08, 0.08, DARK_TRIM);
-        cTrim = pushPart(trimMesh, cTrim, cap.trim, 0, 0.42, -1.87, 1.34, 0.14, 0.08, DARK_TRIM);
-        pushMirrors(0.85, 0.98, 0.80);
-        pushHeadAndTailLights(0.76, 1.91, -1.91, 0.67, brake);
+        if (glbLoaded.myvi) {
+          pushRearPlate(0.56, -1.945);
+          // Match real Myvi Gen 3 front headlamp brow (y=0.72) and upper rear tail clusters (y=0.92).
+          cGlow = pushPart(glowMesh, cGlow, cap.glow, 0.64, 0.72, 1.91, 0.28, 0.08, 0.06, HEADLIGHT_COLOR);
+          cGlow = pushPart(glowMesh, cGlow, cap.glow, -0.64, 0.72, 1.91, 0.28, 0.08, 0.06, HEADLIGHT_COLOR);
+          const tailCol = brake ? TAILLIGHT_BRAKE : TAILLIGHT_DIM;
+          cGlow = pushPart(glowMesh, cGlow, cap.glow, 0.64, 0.92, -1.90, 0.26, 0.09, 0.06, tailCol);
+          cGlow = pushPart(glowMesh, cGlow, cap.glow, -0.64, 0.92, -1.90, 0.26, 0.09, 0.06, tailCol);
+          if (emitHalos && haloMesh) {
+            cHalo = pushPart(haloMesh, cHalo, cap.halo, 0.64, 0.72, 1.95, 0.64, 0.42, 1, HALO_HEADLIGHT);
+            cHalo = pushPart(haloMesh, cHalo, cap.halo, -0.64, 0.72, 1.95, 0.64, 0.42, 1, HALO_HEADLIGHT);
+            const tS = brake ? 0.68 : 0.46;
+            cHalo = pushPart(haloMesh, cHalo, cap.halo, 0.64, 0.92, -1.94, tS, tS * 0.66, 1, HALO_TAIL, 0, Math.PI);
+            cHalo = pushPart(haloMesh, cHalo, cap.halo, -0.64, 0.92, -1.94, tS, tS * 0.66, 1, HALO_TAIL, 0, Math.PI);
+          }
+        } else {
+          pushWheelWithWell(0.76, 0.31, 1.24, 0.31, 0.21, spin);
+          pushWheelWithWell(-0.76, 0.31, 1.24, 0.31, 0.21, spin);
+          pushWheelWithWell(0.76, 0.31, -1.24, 0.31, 0.21, spin);
+          pushWheelWithWell(-0.76, 0.31, -1.24, 0.31, 0.21, spin);
+          pushSlopeGlass(0.40, 1.44, 1.04, 0.95, 1.28, MYVI_BEVEL + 0.012);
+          pushSlopeGlass(-1.68, 0.98, -1.24, 1.43, 1.24, MYVI_BEVEL + 0.012);
+          pushSideWindows(0.86, 0.92, 1.52, 0.13, 0.98, 1.40, -0.34, 1.88, -0.26);
+          cTrim = pushPart(trimMesh, cTrim, cap.trim, 0, 0.56, 1.88, 1.06, 0.20, 0.09, DARK_TRIM);
+          cTrim = pushPart(trimMesh, cTrim, cap.trim, 0, 0.38, 1.86, 1.28, 0.08, 0.08, DARK_TRIM);
+          cTrim = pushPart(trimMesh, cTrim, cap.trim, 0, 0.42, -1.87, 1.34, 0.14, 0.08, DARK_TRIM);
+          pushMirrors(0.85, 0.98, 0.80);
+          pushRearPlate(0.56, -1.915);
+          pushHeadAndTailLights(0.76, 1.91, -1.91, 0.67, brake);
+        }
       } else if (v.kind === 'saga' || v.kind === 'taxi') {
         const isTaxi = v.kind === 'taxi';
         if (cSaga < cap.saga) {
@@ -839,91 +1081,180 @@ export function createFleetRenderer(scene: THREE.Scene, quality: QualityConfig):
           sagaMesh.setColorAt(cSaga, cTmp);
           cSaga++;
         }
-        pushWheelWithWell(0.75, 0.31, 1.36, 0.31, 0.21, spin);
-        pushWheelWithWell(-0.75, 0.31, 1.36, 0.31, 0.21, spin);
-        pushWheelWithWell(0.75, 0.31, -1.36, 0.31, 0.21, spin);
-        pushWheelWithWell(-0.75, 0.31, -1.36, 0.31, 0.21, spin);
-        pushSlopeGlass(0.36, 1.38, 1.02, 0.89, 1.26, SAGA_BEVEL + 0.012);
-        pushSlopeGlass(-1.44, 0.92, -0.96, 1.37, 1.22, SAGA_BEVEL + 0.012);
-        pushSideWindows(0.85, 0.89, 1.48, 0.14, 0.95, 1.35, -0.26, 1.62, -0.20);
-        cTrim = pushPart(trimMesh, cTrim, cap.trim, 0, 0.56, 2.13, 1.04, 0.17, 0.09, DARK_TRIM);
-        cTrim = pushPart(trimMesh, cTrim, cap.trim, 0, 0.38, 2.11, 1.26, 0.08, 0.08, DARK_TRIM);
-        cTrim = pushPart(trimMesh, cTrim, cap.trim, 0, 0.70, 2.14, 0.92, 0.04, 0.06, CHROME_COLOR);
-        pushMirrors(0.84, 0.94, 0.78);
-        if (isTaxi) {
-          cTrim = pushPart(trimMesh, cTrim, cap.trim, 0, 1.46, -0.30, 1.28, 0.08, 1.24, PEARL_WHITE);
-          cRound = pushPart(roundTrimMesh, cRound, cap.roundTrim, 0, 1.56, 0.08, 0.52, 0.15, 0.24, TAXI_YELLOW);
-          cGlow = pushPart(glowMesh, cGlow, cap.glow, 0, 1.57, 0.11, 0.40, 0.09, 0.16, AMBER_SIGN);
+        if (glbLoaded.saga) {
+          if (isTaxi) {
+            cRound = pushPart(roundTrimMesh, cRound, cap.roundTrim, 0, 1.60, 0.06, 0.50, 0.14, 0.22, TAXI_YELLOW);
+            cGlow = pushPart(glowMesh, cGlow, cap.glow, 0, 1.61, 0.09, 0.38, 0.08, 0.14, AMBER_SIGN);
+          }
+          pushRearPlate(0.56, -2.165);
+          cGlow = pushPart(glowMesh, cGlow, cap.glow, 0.62, 0.68, 2.13, 0.28, 0.08, 0.06, HEADLIGHT_COLOR);
+          cGlow = pushPart(glowMesh, cGlow, cap.glow, -0.62, 0.68, 2.13, 0.28, 0.08, 0.06, HEADLIGHT_COLOR);
+          const tailCol = brake ? TAILLIGHT_BRAKE : TAILLIGHT_DIM;
+          cGlow = pushPart(glowMesh, cGlow, cap.glow, 0.62, 0.88, -2.12, 0.28, 0.08, 0.06, tailCol);
+          cGlow = pushPart(glowMesh, cGlow, cap.glow, -0.62, 0.88, -2.12, 0.28, 0.08, 0.06, tailCol);
+          if (emitHalos && haloMesh) {
+            cHalo = pushPart(haloMesh, cHalo, cap.halo, 0.62, 0.68, 2.17, 0.64, 0.42, 1, HALO_HEADLIGHT);
+            cHalo = pushPart(haloMesh, cHalo, cap.halo, -0.62, 0.68, 2.17, 0.64, 0.42, 1, HALO_HEADLIGHT);
+            const tS = brake ? 0.68 : 0.46;
+            cHalo = pushPart(haloMesh, cHalo, cap.halo, 0.62, 0.88, -2.16, tS, tS * 0.66, 1, HALO_TAIL, 0, Math.PI);
+            cHalo = pushPart(haloMesh, cHalo, cap.halo, -0.62, 0.88, -2.16, tS, tS * 0.66, 1, HALO_TAIL, 0, Math.PI);
+          }
+        } else {
+          pushWheelWithWell(0.75, 0.31, 1.36, 0.31, 0.21, spin);
+          pushWheelWithWell(-0.75, 0.31, 1.36, 0.31, 0.21, spin);
+          pushWheelWithWell(0.75, 0.31, -1.36, 0.31, 0.21, spin);
+          pushWheelWithWell(-0.75, 0.31, -1.36, 0.31, 0.21, spin);
+          pushSlopeGlass(0.36, 1.38, 1.02, 0.89, 1.26, SAGA_BEVEL + 0.012);
+          pushSlopeGlass(-1.44, 0.92, -0.96, 1.37, 1.22, SAGA_BEVEL + 0.012);
+          pushSideWindows(0.85, 0.89, 1.48, 0.14, 0.95, 1.35, -0.26, 1.62, -0.20);
+          cTrim = pushPart(trimMesh, cTrim, cap.trim, 0, 0.56, 2.13, 1.04, 0.17, 0.09, DARK_TRIM);
+          cTrim = pushPart(trimMesh, cTrim, cap.trim, 0, 0.38, 2.11, 1.26, 0.08, 0.08, DARK_TRIM);
+          cTrim = pushPart(trimMesh, cTrim, cap.trim, 0, 0.70, 2.14, 0.92, 0.04, 0.06, CHROME_COLOR);
+          pushMirrors(0.84, 0.94, 0.78);
+          if (isTaxi) {
+            cTrim = pushPart(trimMesh, cTrim, cap.trim, 0, 1.46, -0.30, 1.28, 0.08, 1.24, PEARL_WHITE);
+            cRound = pushPart(roundTrimMesh, cRound, cap.roundTrim, 0, 1.56, 0.08, 0.52, 0.15, 0.24, TAXI_YELLOW);
+            cGlow = pushPart(glowMesh, cGlow, cap.glow, 0, 1.57, 0.11, 0.40, 0.09, 0.16, AMBER_SIGN);
+          }
+          pushRearPlate(0.56, -2.165);
+          pushHeadAndTailLights(0.76, 2.16, -2.16, 0.65, brake);
         }
-        pushHeadAndTailLights(0.76, 2.16, -2.16, 0.65, brake);
       } else if (v.kind === 'van') {
         if (cVan < cap.van) {
           vanMesh.setMatrixAt(cVan, mCar);
           vanMesh.setColorAt(cVan, cTmp);
           cVan++;
         }
-        pushWheelWithWell(0.82, 0.34, 1.36, 0.34, 0.23, spin);
-        pushWheelWithWell(-0.82, 0.34, 1.36, 0.34, 0.23, spin);
-        pushWheelWithWell(0.82, 0.34, -1.40, 0.34, 0.23, spin);
-        pushWheelWithWell(-0.82, 0.34, -1.40, 0.34, 0.23, spin);
-        pushSlopeGlass(1.50, 1.88, 2.04, 1.24, 1.58, VAN_BEVEL + 0.012);
-        pushSideWindows(0.92, 1.16, 1.98, 0.06, 1.26, 1.76, 1.18, 1.18);
-        cTrim = pushPart(trimMesh, cTrim, cap.trim, 0, 0.64, 2.21, 1.32, 0.22, 0.10, DARK_TRIM);
-        cTrim = pushPart(trimMesh, cTrim, cap.trim, 0, 0.42, 2.19, 1.62, 0.14, 0.10, DARK_TRIM);
-        cTrim = pushPart(trimMesh, cTrim, cap.trim, 0, 0.96, -0.35, 1.86, 0.08, 3.24, CHROME_COLOR);
-        pushMirrors(0.92, 1.32, 1.84);
-        pushHeadAndTailLights(0.84, 2.27, -2.23, 0.80, brake, false);
+        if (glbLoaded.van) {
+          pushRearPlate(0.64, -2.435);
+          cGlow = pushPart(glowMesh, cGlow, cap.glow, 0.72, 0.82, 2.40, 0.32, 0.09, 0.06, HEADLIGHT_COLOR);
+          cGlow = pushPart(glowMesh, cGlow, cap.glow, -0.72, 0.82, 2.40, 0.32, 0.09, 0.06, HEADLIGHT_COLOR);
+          const tailCol = brake ? TAILLIGHT_BRAKE : TAILLIGHT_DIM;
+          cGlow = pushPart(glowMesh, cGlow, cap.glow, 0.72, 1.08, -2.39, 0.30, 0.09, 0.06, tailCol);
+          cGlow = pushPart(glowMesh, cGlow, cap.glow, -0.72, 1.08, -2.39, 0.30, 0.09, 0.06, tailCol);
+          if (emitHalos && haloMesh) {
+            cHalo = pushPart(haloMesh, cHalo, cap.halo, 0.72, 0.82, 2.44, 0.68, 0.44, 1, HALO_HEADLIGHT);
+            cHalo = pushPart(haloMesh, cHalo, cap.halo, -0.72, 0.82, 2.44, 0.68, 0.44, 1, HALO_HEADLIGHT);
+            const tS = brake ? 0.72 : 0.48;
+            cHalo = pushPart(haloMesh, cHalo, cap.halo, 0.72, 1.08, -2.43, tS, tS * 0.66, 1, HALO_TAIL, 0, Math.PI);
+            cHalo = pushPart(haloMesh, cHalo, cap.halo, -0.72, 1.08, -2.43, tS, tS * 0.66, 1, HALO_TAIL, 0, Math.PI);
+          }
+        } else {
+          pushWheelWithWell(0.82, 0.34, 1.36, 0.34, 0.23, spin);
+          pushWheelWithWell(-0.82, 0.34, 1.36, 0.34, 0.23, spin);
+          pushWheelWithWell(0.82, 0.34, -1.40, 0.34, 0.23, spin);
+          pushWheelWithWell(-0.82, 0.34, -1.40, 0.34, 0.23, spin);
+          pushSlopeGlass(1.50, 1.88, 2.04, 1.24, 1.58, VAN_BEVEL + 0.012);
+          pushSideWindows(0.92, 1.16, 1.98, 0.06, 1.26, 1.76, 1.18, 1.18);
+          cTrim = pushPart(trimMesh, cTrim, cap.trim, 0, 0.64, 2.21, 1.32, 0.22, 0.10, DARK_TRIM);
+          cTrim = pushPart(trimMesh, cTrim, cap.trim, 0, 0.42, 2.19, 1.62, 0.14, 0.10, DARK_TRIM);
+          cTrim = pushPart(trimMesh, cTrim, cap.trim, 0, 0.96, -0.35, 1.86, 0.08, 3.24, CHROME_COLOR);
+          pushMirrors(0.92, 1.32, 1.84);
+          pushRearPlate(0.62, -2.235);
+          pushHeadAndTailLights(0.84, 2.27, -2.23, 0.80, brake, false);
+        }
       } else if (v.kind === 'bus') {
         if (cBus < cap.bus) {
           busMesh.setMatrixAt(cBus, mCar);
           busMesh.setColorAt(cBus, BUS_WHITE);
           cBus++;
         }
-        pushWheelWithWell(1.12, 0.48, 3.10, 0.48, 0.29, spin);
-        pushWheelWithWell(-1.12, 0.48, 3.10, 0.48, 0.29, spin);
-        pushWheelWithWell(1.12, 0.48, -2.95, 0.48, 0.29, spin);
-        pushWheelWithWell(-1.12, 0.48, -2.95, 0.48, 0.29, spin);
-        pushSideWindows(1.22, 2.2, 3.08, 0.025, 1.48, 2.52, -0.02, 9.64);
-        pushSlopeGlass(5.10, 2.50, 5.14, 1.06, 2.16, BUS_BEVEL + 0.015, 0.06);
-        cTrim = pushPart(trimMesh, cTrim, cap.trim, 0, 0.78, 0, 2.46, 0.46, 10.16, BUS_BLUE);
-        cTrim = pushPart(trimMesh, cTrim, cap.trim, 0, 1.12, 0, 2.46, 0.18, 10.16, BUS_RED);
-        cTrim = pushPart(trimMesh, cTrim, cap.trim, 0, 2.76, 5.16, 1.72, 0.30, 0.10, DARK_TRIM);
-        cTrim = pushPart(trimMesh, cTrim, cap.trim, 0, 3.14, 0.85, 1.54, 0.24, 2.24, PEARL_WHITE);
-        cTrim = pushPart(trimMesh, cTrim, cap.trim, 0, 3.12, -2.0, 1.46, 0.20, 1.80, CHROME_COLOR);
-        cGlow = pushPart(glowMesh, cGlow, cap.glow, 0, 2.76, 5.22, 1.54, 0.22, 0.05, AMBER_SIGN);
-        pushHeadAndTailLights(1.12, 5.25, -5.18, 0.80, brake);
+        if (glbLoaded.bus) {
+          pushRearPlate(0.64, -5.135, 0.56, 0.16);
+          pushHeadAndTailLights(1.06, 5.12, -5.12, 0.82, brake);
+        } else {
+          pushWheelWithWell(1.12, 0.48, 3.10, 0.48, 0.29, spin);
+          pushWheelWithWell(-1.12, 0.48, 3.10, 0.48, 0.29, spin);
+          pushWheelWithWell(1.12, 0.48, -2.95, 0.48, 0.29, spin);
+          pushWheelWithWell(-1.12, 0.48, -2.95, 0.48, 0.29, spin);
+          pushSideWindows(1.22, 2.2, 3.08, 0.025, 1.48, 2.52, -0.02, 9.64);
+          pushSlopeGlass(5.10, 2.50, 5.14, 1.06, 2.16, BUS_BEVEL + 0.015, 0.06);
+          cTrim = pushPart(trimMesh, cTrim, cap.trim, 0, 0.78, 0, 2.46, 0.46, 10.16, BUS_BLUE);
+          cTrim = pushPart(trimMesh, cTrim, cap.trim, 0, 1.12, 0, 2.46, 0.18, 10.16, BUS_RED);
+          cTrim = pushPart(trimMesh, cTrim, cap.trim, 0, 2.76, 5.16, 1.72, 0.30, 0.10, DARK_TRIM);
+          cTrim = pushPart(trimMesh, cTrim, cap.trim, 0, 3.14, 0.85, 1.54, 0.24, 2.24, PEARL_WHITE);
+          cTrim = pushPart(trimMesh, cTrim, cap.trim, 0, 3.12, -2.0, 1.46, 0.20, 1.80, CHROME_COLOR);
+          cGlow = pushPart(glowMesh, cGlow, cap.glow, 0, 2.76, 5.22, 1.54, 0.22, 0.05, AMBER_SIGN);
+          pushRearPlate(0.62, -5.185, 0.56, 0.16);
+          pushHeadAndTailLights(1.12, 5.25, -5.18, 0.80, brake);
+        }
       } else if (v.kind === 'polis_mpv') {
         if (cMpv < cap.mpv) {
           mpvMesh.setMatrixAt(cMpv, mCar);
           mpvMesh.setColorAt(cMpv, PEARL_WHITE);
           cMpv++;
         }
-        pushWheelWithWell(0.80, 0.34, 1.44, 0.34, 0.23, spin);
-        pushWheelWithWell(-0.80, 0.34, 1.44, 0.34, 0.23, spin);
-        pushWheelWithWell(0.80, 0.34, -1.42, 0.34, 0.23, spin);
-        pushWheelWithWell(-0.80, 0.34, -1.42, 0.34, 0.23, spin);
-        pushSlopeGlass(0.42, 1.62, 1.20, 1.06, 1.42, MPV_BEVEL + 0.012);
-        pushSlopeGlass(-2.06, 1.18, -1.66, 1.64, 1.38, MPV_BEVEL + 0.012);
-        pushSideWindows(0.90, 1.04, 1.70, 0.10, 1.10, 1.55, -0.52, 2.38, -0.35);
-        cTrim = pushPart(trimMesh, cTrim, cap.trim, 0, 0.84, -0.05, 1.82, 0.24, 3.82, POLIS_BLUE);
-        cTrim = pushPart(trimMesh, cTrim, cap.trim, 0, 1.09, 1.60, 1.38, 0.045, 0.68, POLIS_LIGHT_BLUE, 0.12);
-        cTrim = pushPart(trimMesh, cTrim, cap.trim, 0, 0.62, 2.23, 1.22, 0.20, 0.10, DARK_TRIM);
-        cTrim = pushPart(trimMesh, cTrim, cap.trim, 0, 0.42, 2.21, 1.44, 0.09, 0.09, DARK_TRIM);
-        pushMirrors(0.89, 1.10, 0.96);
-        cTrim = pushPart(trimMesh, cTrim, cap.trim, 0, 1.72, 0.06, 1.22, 0.06, 0.24, DARK_TRIM);
         const activeSiren = v.siren !== false;
         const redCol = activeSiren && sirenPhase ? SIREN_RED_ON : SIREN_RED_OFF;
         const blueCol = activeSiren && !sirenPhase ? SIREN_BLUE_ON : SIREN_BLUE_OFF;
-        cGlow = pushPart(glowMesh, cGlow, cap.glow, 0.38, 1.80, 0.06, 0.46, 0.13, 0.22, redCol);
-        cGlow = pushPart(glowMesh, cGlow, cap.glow, -0.38, 1.80, 0.06, 0.46, 0.13, 0.22, blueCol);
-        cPolisDecal = pushPart(polisDecalMesh, cPolisDecal, cap.polisDecal, 0.918, 0.85, -0.16, 1.16, 0.40, 1, undefined, 0, Math.PI * 0.5);
-        cPolisDecal = pushPart(polisDecalMesh, cPolisDecal, cap.polisDecal, -0.918, 0.85, -0.16, 1.16, 0.40, 1, undefined, 0, -Math.PI * 0.5);
-        cPolisDecal = pushPart(polisDecalMesh, cPolisDecal, cap.polisDecal, 0, 1.125, 1.60, 0.96, 0.34, 1, undefined, -Math.PI * 0.5 + 0.12);
-        cPolisDecal = pushPart(polisDecalMesh, cPolisDecal, cap.polisDecal, 0, 1.718, -0.82, 0.98, 0.36, 1, undefined, -Math.PI * 0.5);
-        cPolisDecal = pushPart(polisDecalMesh, cPolisDecal, cap.polisDecal, 0, 0.95, -2.23, 0.92, 0.30, 1, undefined, 0, Math.PI);
-        pushHeadAndTailLights(0.84, 2.27, -2.27, 0.74, brake);
+        if (glbLoaded.mpv) {
+          // Real Proton Saga Malaysian patrol sedan with flashing roof lightbar and POLIS markings.
+          cTrim = pushPart(trimMesh, cTrim, cap.trim, 0, 1.56, 0.02, 1.06, 0.05, 0.22, DARK_TRIM);
+          cGlow = pushPart(glowMesh, cGlow, cap.glow, 0.32, 1.63, 0.02, 0.40, 0.11, 0.20, redCol);
+          cGlow = pushPart(glowMesh, cGlow, cap.glow, -0.32, 1.63, 0.02, 0.40, 0.11, 0.20, blueCol);
+          cPolisDecal = pushPart(polisDecalMesh, cPolisDecal, cap.polisDecal, 0.855, 0.72, -0.06, 1.04, 0.32, 1, undefined, 0, Math.PI * 0.5);
+          cPolisDecal = pushPart(polisDecalMesh, cPolisDecal, cap.polisDecal, -0.855, 0.72, -0.06, 1.04, 0.32, 1, undefined, 0, -Math.PI * 0.5);
+          cPolisDecal = pushPart(polisDecalMesh, cPolisDecal, cap.polisDecal, 0, 0.90, -2.16, 0.82, 0.24, 1, undefined, 0, Math.PI);
+          pushRearPlate(0.56, -2.165);
+          if (emitHalos && haloMesh && activeSiren) {
+            cHalo = pushPart(
+              haloMesh,
+              cHalo,
+              cap.halo,
+              sirenPhase ? 0.32 : -0.32,
+              1.63,
+              -0.08,
+              0.88,
+              0.52,
+              1,
+              sirenPhase ? HALO_SIREN_RED : HALO_SIREN_BLUE,
+              0,
+              Math.PI,
+            );
+          }
+          pushHeadAndTailLights(0.66, 2.15, -2.15, 0.66, brake);
+        } else {
+          pushWheelWithWell(0.80, 0.34, 1.44, 0.34, 0.23, spin);
+          pushWheelWithWell(-0.80, 0.34, 1.44, 0.34, 0.23, spin);
+          pushWheelWithWell(0.80, 0.34, -1.42, 0.34, 0.23, spin);
+          pushWheelWithWell(-0.80, 0.34, -1.42, 0.34, 0.23, spin);
+          pushSlopeGlass(0.42, 1.62, 1.20, 1.06, 1.42, MPV_BEVEL + 0.012);
+          pushSlopeGlass(-2.06, 1.18, -1.66, 1.64, 1.38, MPV_BEVEL + 0.012);
+          pushSideWindows(0.90, 1.04, 1.70, 0.10, 1.10, 1.55, -0.52, 2.38, -0.35);
+          cTrim = pushPart(trimMesh, cTrim, cap.trim, 0, 0.84, -0.05, 1.82, 0.24, 3.82, POLIS_BLUE);
+          cTrim = pushPart(trimMesh, cTrim, cap.trim, 0, 1.09, 1.60, 1.38, 0.045, 0.68, POLIS_LIGHT_BLUE, 0.12);
+          cTrim = pushPart(trimMesh, cTrim, cap.trim, 0, 0.62, 2.23, 1.22, 0.20, 0.10, DARK_TRIM);
+          cTrim = pushPart(trimMesh, cTrim, cap.trim, 0, 0.42, 2.21, 1.44, 0.09, 0.09, DARK_TRIM);
+          pushMirrors(0.89, 1.10, 0.96);
+          cTrim = pushPart(trimMesh, cTrim, cap.trim, 0, 1.72, 0.06, 1.22, 0.06, 0.24, DARK_TRIM);
+          cGlow = pushPart(glowMesh, cGlow, cap.glow, 0.38, 1.80, 0.06, 0.46, 0.13, 0.22, redCol);
+          cGlow = pushPart(glowMesh, cGlow, cap.glow, -0.38, 1.80, 0.06, 0.46, 0.13, 0.22, blueCol);
+          cPolisDecal = pushPart(polisDecalMesh, cPolisDecal, cap.polisDecal, 0.918, 0.85, -0.16, 1.16, 0.40, 1, undefined, 0, Math.PI * 0.5);
+          cPolisDecal = pushPart(polisDecalMesh, cPolisDecal, cap.polisDecal, -0.918, 0.85, -0.16, 1.16, 0.40, 1, undefined, 0, -Math.PI * 0.5);
+          cPolisDecal = pushPart(polisDecalMesh, cPolisDecal, cap.polisDecal, 0, 1.125, 1.60, 0.96, 0.34, 1, undefined, -Math.PI * 0.5 + 0.12);
+          cPolisDecal = pushPart(polisDecalMesh, cPolisDecal, cap.polisDecal, 0, 1.718, -0.82, 0.98, 0.36, 1, undefined, -Math.PI * 0.5);
+          cPolisDecal = pushPart(polisDecalMesh, cPolisDecal, cap.polisDecal, 0, 0.95, -2.23, 0.92, 0.30, 1, undefined, 0, Math.PI);
+          pushRearPlate(0.60, -2.275);
+          if (emitHalos && haloMesh && activeSiren) {
+            cHalo = pushPart(
+              haloMesh,
+              cHalo,
+              cap.halo,
+              sirenPhase ? 0.38 : -0.38,
+              1.80,
+              -0.06,
+              0.92,
+              0.54,
+              1,
+              sirenPhase ? HALO_SIREN_RED : HALO_SIREN_BLUE,
+              0,
+              Math.PI,
+            );
+          }
+          pushHeadAndTailLights(0.84, 2.27, -2.27, 0.74, brake);
+        }
       } else {
-        // Underbone traffic bikes: kapcai, delivery ("TAPAU"), and polis_bike.
+        // Underbone traffic bikes: Honda EX5 kapcai, TapauNow delivery, and polis_bike.
         const isDelivery = v.kind === 'delivery';
         const isPolis = v.kind === 'polis_bike';
         if (cBike < cap.bike) {
@@ -931,23 +1262,27 @@ export function createFleetRenderer(scene: THREE.Scene, quality: QualityConfig):
           bikeMesh.setColorAt(cBike, cTmp);
           cBike++;
         }
-        if (cWheel < cap.wheel) {
-          vPartPos.set(0, 0.29, 0.62);
-          vPartScale.set(0.11, 0.29, 0.29);
-          ePart.set(spin, 0, 0);
-          qPart.setFromEuler(ePart);
-          mLocal.compose(vPartPos, qPart, vPartScale);
-          mFinal.multiplyMatrices(mCar, mLocal);
-          wheelMesh.setMatrixAt(cWheel++, mFinal);
-        }
-        if (cWheel < cap.wheel) {
-          vPartPos.set(0, 0.29, -0.62);
-          vPartScale.set(0.11, 0.29, 0.29);
-          ePart.set(spin, 0, 0);
-          qPart.setFromEuler(ePart);
-          mLocal.compose(vPartPos, qPart, vPartScale);
-          mFinal.multiplyMatrices(mCar, mLocal);
-          wheelMesh.setMatrixAt(cWheel++, mFinal);
+        if (!glbLoaded.bike) {
+          if (cWheel < cap.wheel) {
+            vPartPos.set(0, 0.29, 0.62);
+            vPartScale.set(0.11, 0.29, 0.29);
+            ePart.set(spin, 0, 0);
+            qPart.setFromEuler(ePart);
+            mLocal.compose(vPartPos, qPart, vPartScale);
+            mFinal.multiplyMatrices(mCar, mLocal);
+            wheelMesh.setMatrixAt(cWheel++, mFinal);
+          }
+          if (cWheel < cap.wheel) {
+            vPartPos.set(0, 0.29, -0.62);
+            vPartScale.set(0.11, 0.29, 0.29);
+            ePart.set(spin, 0, 0);
+            qPart.setFromEuler(ePart);
+            mLocal.compose(vPartPos, qPart, vPartScale);
+            mFinal.multiplyMatrices(mCar, mLocal);
+            wheelMesh.setMatrixAt(cWheel++, mFinal);
+          }
+          cTrim = pushPart(trimMesh, cTrim, cap.trim, 0, 0.94, 0.42, 0.66, 0.05, 0.05, DARK_TRIM);
+          cTrim = pushPart(trimMesh, cTrim, cap.trim, 0, 0.72, -0.34, 0.24, 0.09, 0.56, DARK_TRIM);
         }
         // Connected seated rider silhouette + glossy full-face helmet + curved smoked visor.
         const shirtCol = isPolis
@@ -956,17 +1291,15 @@ export function createFleetRenderer(scene: THREE.Scene, quality: QualityConfig):
             ? TAPAU_GREEN
             : cTmp.setHex(SHIRT_COLORS[v.id % SHIRT_COLORS.length]);
         const helmetCol = isPolis ? PEARL_WHITE : isDelivery ? TAPAU_GREEN : HELMET_DARK;
-        cRider = pushPart(riderMesh, cRider, cap.rider, 0, 0, 0, 1.0, 1.0, 1.0, shirtCol);
-        cRound = pushPart(roundTrimMesh, cRound, cap.roundTrim, 0, 1.42, -0.02, 0.27, 0.28, 0.31, helmetCol);
-        cGlass = pushPart(glassMesh, cGlass, cap.glass, 0, 1.43, 0.075, 0.24, 0.085, 0.14, undefined, -0.1);
-        cTrim = pushPart(trimMesh, cTrim, cap.trim, 0, 0.94, 0.42, 0.66, 0.05, 0.05, DARK_TRIM);
-        cTrim = pushPart(trimMesh, cTrim, cap.trim, 0, 0.72, -0.34, 0.24, 0.09, 0.56, DARK_TRIM);
+        cRider = pushPart(riderMesh, cRider, cap.rider, 0, 0.04, -0.02, 1.0, 1.0, 1.0, shirtCol);
+        cRound = pushPart(roundTrimMesh, cRound, cap.roundTrim, 0, 1.46, -0.04, 0.27, 0.28, 0.31, helmetCol);
+        cGlass = pushPart(glassMesh, cGlass, cap.glass, 0, 1.47, 0.055, 0.24, 0.085, 0.14, undefined, -0.1);
 
         if (isDelivery) {
-          cTrim = pushPart(trimMesh, cTrim, cap.trim, 0, 1.02, -0.64, 0.48, 0.46, 0.48, TAPAU_GREEN);
-          cTapauDecal = pushPart(tapauDecalMesh, cTapauDecal, cap.tapauDecal, 0, 1.03, -0.888, 0.46, 0.22, 1, undefined, 0, Math.PI);
-          cTapauDecal = pushPart(tapauDecalMesh, cTapauDecal, cap.tapauDecal, 0.248, 1.03, -0.64, 0.44, 0.22, 1, undefined, 0, Math.PI * 0.5);
-          cTapauDecal = pushPart(tapauDecalMesh, cTapauDecal, cap.tapauDecal, -0.248, 1.03, -0.64, 0.44, 0.22, 1, undefined, 0, -Math.PI * 0.5);
+          cTrim = pushPart(trimMesh, cTrim, cap.trim, 0, 1.05, -0.64, 0.48, 0.46, 0.48, TAPAU_GREEN);
+          cTapauDecal = pushPart(tapauDecalMesh, cTapauDecal, cap.tapauDecal, 0, 1.06, -0.888, 0.46, 0.22, 1, undefined, 0, Math.PI);
+          cTapauDecal = pushPart(tapauDecalMesh, cTapauDecal, cap.tapauDecal, 0.248, 1.06, -0.64, 0.44, 0.22, 1, undefined, 0, Math.PI * 0.5);
+          cTapauDecal = pushPart(tapauDecalMesh, cTapauDecal, cap.tapauDecal, -0.248, 1.06, -0.64, 0.44, 0.22, 1, undefined, 0, -Math.PI * 0.5);
         } else if (isPolis) {
           pushSlopeGlass(0.40, 1.28, 0.56, 0.94, 0.38, 0.02, 0.03);
           cTrim = pushPart(trimMesh, cTrim, cap.trim, 0.27, 0.72, -0.58, 0.19, 0.29, 0.44, POLIS_BLUE);
@@ -979,12 +1312,17 @@ export function createFleetRenderer(scene: THREE.Scene, quality: QualityConfig):
           cPolisDecal = pushPart(polisDecalMesh, cPolisDecal, cap.polisDecal, -0.372, 0.72, -0.58, 0.40, 0.18, 1, undefined, 0, -Math.PI * 0.5);
         }
 
-        cGlow = pushPart(glowMesh, cGlow, cap.glow, 0, 0.87, 0.64, 0.18, 0.11, 0.06, HEADLIGHT_COLOR);
-        cGlow = pushPart(glowMesh, cGlow, cap.glow, 0, 0.78, -0.88, 0.17, 0.09, 0.06, brake ? TAILLIGHT_BRAKE : TAILLIGHT_DIM);
+        cGlow = pushPart(glowMesh, cGlow, cap.glow, 0, 0.94, 0.44, 0.17, 0.10, 0.06, HEADLIGHT_COLOR);
+        cGlow = pushPart(glowMesh, cGlow, cap.glow, 0, 0.76, -0.84, 0.15, 0.08, 0.06, brake ? TAILLIGHT_BRAKE : TAILLIGHT_DIM);
+        pushRearPlate(0.52, -0.88, 0.22, 0.08);
+        if (emitHalos && haloMesh) {
+          cHalo = pushPart(haloMesh, cHalo, cap.halo, 0, 0.94, 0.48, 0.44, 0.32, 1, HALO_HEADLIGHT);
+          cHalo = pushPart(haloMesh, cHalo, cap.halo, 0, 0.76, -0.88, brake ? 0.56 : 0.38, brake ? 0.40 : 0.28, 1, HALO_TAIL, 0, Math.PI);
+        }
       }
     }
 
-    const counts = [
+    const counts: number[] = [
       cMyvi,
       cSaga,
       cVan,
@@ -999,7 +1337,10 @@ export function createFleetRenderer(scene: THREE.Scene, quality: QualityConfig):
       cGlow,
       cPolisDecal,
       cTapauDecal,
+      cShadow,
     ];
+    if (haloMesh) counts.push(cHalo);
+    if (plateDecalMesh) counts.push(cPlate);
     for (let i = 0; i < allMeshes.length; i++) {
       const mesh = allMeshes[i];
       mesh.count = counts[i];
@@ -1012,8 +1353,10 @@ export function createFleetRenderer(scene: THREE.Scene, quality: QualityConfig):
   }
 
   function dispose(): void {
+    disposed = true;
     scene.remove(group);
     for (const mesh of allMeshes) mesh.dispose();
+    for (const mat of glbMaterials) mat.dispose();
     myviGeo.dispose();
     sagaGeo.dispose();
     vanGeo.dispose();
@@ -1026,14 +1369,21 @@ export function createFleetRenderer(scene: THREE.Scene, quality: QualityConfig):
     roundGeo.dispose();
     riderGeo.dispose();
     decalPlane.dispose();
+    shadowGeo.dispose();
     bodyMat.dispose();
     wheelMat.dispose();
     glassMat.dispose();
     trimMat.dispose();
     riderMat.dispose();
     glowMat.dispose();
+    shadowMat.dispose();
+    haloMat?.dispose();
+    plateDecalMat?.dispose();
     polisDecalMat.dispose();
     tapauDecalMat.dispose();
+    shadowTex?.dispose();
+    haloTex?.dispose();
+    plateTex?.dispose();
     polisTex?.dispose();
     tapauTex?.dispose();
   }

@@ -11,13 +11,23 @@ import type {
   SurfaceType,
   Vec3,
   WorldApi,
+  ZebraCrossing,
 } from '../core/types.ts';
 
+export type { ZebraCrossing };
+
+// Unified vertical elevation datum across roads, parks, raised sidewalks, and rivers.
+export const ROAD_Y = 0;
+export const PARK_Y = 0.10;
+export const SIDEWALK_Y = 0.14;
 export const RIVER_Y = -1.2;
+
 const ROAD_GRID_CELL = 100;
+const CROSSING_GRID_CELL = 100;
 const CHUNK_BUCKET_CELL = 300;
 const ELEVATED_MIN_Y = 0.2;
 const LOW_RAMP_THRESHOLD = 1.2;
+const ZEBRA_HALF_LEN = 1.3;
 
 interface IndexedPoly {
   pts: Poly2D;
@@ -186,9 +196,21 @@ export function createWorld(city: CityData): WorldApi {
   const signalMap = new Map<number, SignalGroup>();
   const chunkMap = new Map<string, ChunkColliders>();
   const chunkBuckets = new Map<string, ChunkColliders[]>();
+  const heroBuildings: IndexedBuilding[] = [];
+  const crossings: ZebraCrossing[] = [];
+  const crossingGrid = new Map<string, ZebraCrossing[]>();
 
   for (const sig of city.signals) {
     signalMap.set(sig.nodeId, sig);
+  }
+
+  // Index freestanding custom hero tower colliders once so pushOut handles them globally.
+  if (city.heroColliders) {
+    for (const hc of city.heroColliders) {
+      const idx = indexPoly(hc.pts);
+      if (!idx) continue;
+      heroBuildings.push({ ...idx, h: hc.h });
+    }
   }
 
   const insertGrid = (grid: Map<string, EdgeMeta[]>, meta: EdgeMeta, pad: number): void => {
@@ -230,6 +252,65 @@ export function createWorld(city: CityData): WorldApi {
     insertGrid(edgeGrid, meta, pad);
     if (meta.isElevated) {
       insertGrid(elevatedGrid, meta, pad);
+    }
+  }
+
+  // Precompute deterministic zebra crossings behind signalized intersection setbacks.
+  const insertCrossing = (c: ZebraCrossing): void => {
+    crossings.push(c);
+    const mx = (c.x0 + c.x1) * 0.5;
+    const mz = (c.z0 + c.z1) * 0.5;
+    const k = cellKey(Math.floor(mx / CROSSING_GRID_CELL), Math.floor(mz / CROSSING_GRID_CELL));
+    let list = crossingGrid.get(k);
+    if (!list) {
+      list = [];
+      crossingGrid.set(k, list);
+    }
+    list.push(c);
+  };
+
+  for (const edge of city.edges) {
+    const meta = edgeMetaCache.get(edge);
+    if (!meta || meta.isElevated || meta.totalLength < 7.0) continue;
+    const hasA = signalMap.has(edge.a);
+    const hasB = signalMap.has(edge.b);
+    if (!hasA && !hasB) continue;
+
+    const len = meta.totalLength;
+    const maxStop = Math.max(3.0, len * 0.35);
+    const defaultSetback = Math.max(3.5, edge.width * 0.5 + 1.0);
+    const stopA = clamp(edge.sa ?? defaultSetback, 3.0, maxStop);
+    const stopB = clamp(edge.sb ?? defaultSetback, 3.0, maxStop);
+    const bothFit = !hasA || !hasB || stopA + stopB + 5.6 <= len;
+
+    const addArmCrossing = (nodeId: number, sCenter: number): void => {
+      const sample = sampleEdgeAt(meta, sCenter);
+      const halfW = Math.max(1.5, edge.width * 0.5);
+      // Endpoints rest cleanly on the raised sidewalks flanking both kerbs.
+      const span = halfW + 0.45;
+      const lx = sample.tz;
+      const lz = -sample.tx;
+      const x0 = sample.x + lx * span;
+      const z0 = sample.z + lz * span;
+      const x1 = sample.x - lx * span;
+      const z1 = sample.z - lz * span;
+      insertCrossing({
+        nodeId,
+        x0,
+        z0,
+        x1,
+        z1,
+        axisHeading: Math.atan2(x1 - x0, z1 - z0),
+        roadHeading: Math.atan2(sample.tx, sample.tz),
+        width: edge.width,
+      });
+    };
+
+    if (hasA && stopA + ZEBRA_HALF_LEN + 1.4 <= len && (bothFit || stopA + ZEBRA_HALF_LEN <= len * 0.48)) {
+      addArmCrossing(edge.a, stopA + ZEBRA_HALF_LEN);
+    }
+    if (hasB && stopB + ZEBRA_HALF_LEN + 1.4 <= len && (bothFit || !hasA)) {
+      addArmCrossing(edge.b, len - (stopB + ZEBRA_HALF_LEN));
     }
   }
 
@@ -452,7 +533,25 @@ export function createWorld(city: CityData): WorldApi {
       return bestDeckY;
     }
 
-    // 2. Check recessed Klang/Gombak river polygons.
+    // 2. Check ground-level road corridors (asphalt sits at ROAD_Y = 0).
+    const cellEdges = edgeGrid.get(cellKey(cx, cz));
+    if (cellEdges) {
+      for (let eIdx = 0; eIdx < cellEdges.length; eIdx++) {
+        const meta = cellEdges[eIdx];
+        const halfW = meta.edge.width * 0.5 + 0.15;
+        const pts = meta.edge.pts;
+        for (let i = 0; i < pts.length - 1; i++) {
+          const p0 = pts[i];
+          const p1 = pts[i + 1];
+          const res = closestPointOnSegment2D(x, z, p0[0], p0[2], p1[0], p1[2]);
+          if (res.dist > halfW) continue;
+          const segY = p0[1] + (p1[1] - p0[1]) * res.t;
+          if (segY <= 0.25) return ROAD_Y;
+        }
+      }
+    }
+
+    // 3. Check recessed Klang/Gombak river polygons.
     const nearbyChunks = gatherChunksNear(x, z, 2);
     for (const chunk of nearbyChunks) {
       for (const poly of chunk.water) {
@@ -460,7 +559,15 @@ export function createWorld(city: CityData): WorldApi {
       }
     }
 
-    return 0;
+    // 4. Check registered parks (+0.10 m turf datum).
+    for (const chunk of nearbyChunks) {
+      for (const poly of chunk.parks) {
+        if (pointInPoly(x, z, poly)) return PARK_Y;
+      }
+    }
+
+    // 5. Default urban ground outside roads, water, and parks is raised sidewalk (+0.14 m).
+    return SIDEWALK_Y;
   }
 
   function surface(x: number, z: number, y = 0): SurfaceType {
@@ -503,69 +610,77 @@ export function createWorld(city: CityData): WorldApi {
     let px = x;
     let pz = z;
 
+    const testBuilding = (bld: IndexedBuilding): void => {
+      if (y > bld.h + 0.5) return;
+      if (
+        px < bld.minX - r ||
+        px > bld.maxX + r ||
+        pz < bld.minZ - r ||
+        pz > bld.maxZ + r
+      ) {
+        return;
+      }
+
+      const pts = bld.pts;
+      let minDist = Infinity;
+      let closestX = px;
+      let closestZ = pz;
+      let segDx = 1;
+      let segDz = 0;
+
+      for (let i = 0; i < pts.length; i++) {
+        const a = pts[i];
+        const b = pts[(i + 1) % pts.length];
+        const res = closestPointOnSegment2D(px, pz, a[0], a[1], b[0], b[1]);
+        if (res.dist < minDist) {
+          minDist = res.dist;
+          closestX = res.cx;
+          closestZ = res.cz;
+          segDx = b[0] - a[0];
+          segDz = b[1] - a[1];
+        }
+      }
+
+      const inside = pointInPoly(px, pz, bld);
+      if (!inside && minDist >= r) return;
+
+      let nx: number;
+      let nz: number;
+      if (minDist > 1e-6) {
+        const sign = inside ? -1 : 1;
+        nx = ((px - closestX) / minDist) * sign;
+        nz = ((pz - closestZ) / minDist) * sign;
+      } else {
+        // Degenerate center-on-edge case: derive outward normal from polygon winding.
+        const len = Math.hypot(segDx, segDz) || 1;
+        nx = (segDz / len) * bld.areaSign;
+        nz = (-segDx / len) * bld.areaSign;
+      }
+
+      const nLen = Math.hypot(nx, nz) || 1;
+      nx /= nLen;
+      nz /= nLen;
+
+      const depth = inside ? minDist + r : r - minDist;
+      px += nx * depth;
+      pz += nz * depth;
+      hit = true;
+      if (depth >= bestDepth) {
+        bestDepth = depth;
+        bestNx = nx;
+        bestNz = nz;
+        bestKind = 'building';
+      }
+    };
+
+    for (const bld of heroBuildings) {
+      testBuilding(bld);
+    }
+
     const nearby = gatherChunksNear(x, z, r + 4);
     for (const chunk of nearby) {
       for (const bld of chunk.buildings) {
-        if (y > bld.h + 0.5) continue;
-        if (
-          px < bld.minX - r ||
-          px > bld.maxX + r ||
-          pz < bld.minZ - r ||
-          pz > bld.maxZ + r
-        ) {
-          continue;
-        }
-
-        const pts = bld.pts;
-        let minDist = Infinity;
-        let closestX = px;
-        let closestZ = pz;
-        let segDx = 1;
-        let segDz = 0;
-
-        for (let i = 0; i < pts.length; i++) {
-          const a = pts[i];
-          const b = pts[(i + 1) % pts.length];
-          const res = closestPointOnSegment2D(px, pz, a[0], a[1], b[0], b[1]);
-          if (res.dist < minDist) {
-            minDist = res.dist;
-            closestX = res.cx;
-            closestZ = res.cz;
-            segDx = b[0] - a[0];
-            segDz = b[1] - a[1];
-          }
-        }
-
-        const inside = pointInPoly(px, pz, bld);
-        if (!inside && minDist >= r) continue;
-
-        let nx: number;
-        let nz: number;
-        if (minDist > 1e-6) {
-          const sign = inside ? -1 : 1;
-          nx = ((px - closestX) / minDist) * sign;
-          nz = ((pz - closestZ) / minDist) * sign;
-        } else {
-          // Degenerate center-on-edge case: derive outward normal from polygon winding.
-          const len = Math.hypot(segDx, segDz) || 1;
-          nx = (segDz / len) * bld.areaSign;
-          nz = (-segDx / len) * bld.areaSign;
-        }
-
-        const nLen = Math.hypot(nx, nz) || 1;
-        nx /= nLen;
-        nz /= nLen;
-
-        const depth = inside ? minDist + r : r - minDist;
-        px += nx * depth;
-        pz += nz * depth;
-        hit = true;
-        if (depth >= bestDepth) {
-          bestDepth = depth;
-          bestNx = nx;
-          bestNz = nz;
-          bestKind = 'building';
-        }
+        testBuilding(bld);
       }
     }
 
@@ -748,15 +863,41 @@ export function createWorld(city: CityData): WorldApi {
     chunkMap.delete(key);
   }
 
+  function crossingsNear(x: number, z: number, radius: number): ZebraCrossing[] {
+    if (crossings.length === 0 || radius <= 0) return [];
+    const cMinX = Math.floor((x - radius) / CROSSING_GRID_CELL);
+    const cMaxX = Math.floor((x + radius) / CROSSING_GRID_CELL);
+    const cMinZ = Math.floor((z - radius) / CROSSING_GRID_CELL);
+    const cMaxZ = Math.floor((z + radius) / CROSSING_GRID_CELL);
+    const r2 = radius * radius;
+    const out: ZebraCrossing[] = [];
+    for (let cx = cMinX; cx <= cMaxX; cx++) {
+      for (let cz = cMinZ; cz <= cMaxZ; cz++) {
+        const list = crossingGrid.get(cellKey(cx, cz));
+        if (!list) continue;
+        for (const c of list) {
+          const dx = (c.x0 + c.x1) * 0.5 - x;
+          const dz = (c.z0 + c.z1) * 0.5 - z;
+          if (dx * dx + dz * dz <= r2) {
+            out.push(c);
+          }
+        }
+      }
+    }
+    return out;
+  }
+
   return {
     city,
     bounds,
+    crossings,
     groundY,
     surface,
     pushOut,
     nearestEdge,
     lanePoint,
     signalState,
+    crossingsNear,
     registerChunkColliders,
     unregisterChunkColliders,
   };

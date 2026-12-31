@@ -52,6 +52,7 @@ export function createCamera(
   let photoDist = 4.6;
 
   let handlebars: HandlebarRig | null = null;
+  let chaseInitialized = false;
   const camPos = new THREE.Vector3(0, 2.2, -5);
   const targetPos = new THREE.Vector3(0, 1.1, 2);
   const desiredPos = new THREE.Vector3();
@@ -137,22 +138,30 @@ export function createCamera(
 
     if (mode === 'chase') {
       const speedFrac = clamp(kmh / 140, 0, 1);
-      const backDist = 4.4 + speedFrac * 0.9 + (superman ? 0.45 : 0);
-      const height = 1.85 + wheeliePitch * 0.28 - (superman ? 0.18 : 0);
+      const backDist = 4.25 + speedFrac * 0.9 + (superman ? 0.45 : 0);
+      const height = 1.92 + wheeliePitch * 0.28 - (superman ? 0.18 : 0);
+      const lookY = 1.25 + wheeliePitch * 0.45;
 
       desiredPos.set(
         px - sinH * backDist + leftX * (lean * 0.22),
         py + height,
         pz - cosH * backDist + leftZ * (lean * 0.22),
       );
-      desiredLook.set(px + sinH * 3.6, py + 1.08 + wheeliePitch * 0.45, pz + cosH * 3.6);
+      desiredLook.set(px + sinH * 3.6, py + lookY, pz + cosH * 3.6);
 
-      camPos.x = damp(camPos.x, desiredPos.x, 8.5, dt);
-      camPos.y = damp(camPos.y, desiredPos.y, 7.5, dt);
-      camPos.z = damp(camPos.z, desiredPos.z, 8.5, dt);
-      targetPos.x = damp(targetPos.x, desiredLook.x, 12, dt);
-      targetPos.y = damp(targetPos.y, desiredLook.y, 12, dt);
-      targetPos.z = damp(targetPos.z, desiredLook.z, 12, dt);
+      // Snap immediately on first chase frame or long teleports so the camera never swoops through towers.
+      if (!chaseInitialized || camPos.distanceToSquared(desiredPos) > 900) {
+        camPos.copy(desiredPos);
+        targetPos.copy(desiredLook);
+        chaseInitialized = true;
+      } else {
+        camPos.x = damp(camPos.x, desiredPos.x, 8.5, dt);
+        camPos.y = damp(camPos.y, desiredPos.y, 7.5, dt);
+        camPos.z = damp(camPos.z, desiredPos.z, 8.5, dt);
+        targetPos.x = damp(targetPos.x, desiredLook.x, 12, dt);
+        targetPos.y = damp(targetPos.y, desiredLook.y, 12, dt);
+        targetPos.z = damp(targetPos.z, desiredLook.z, 12, dt);
+      }
 
       if (g.world) {
         const minY = g.world.groundY(camPos.x, camPos.z, camPos.y) + 0.45;

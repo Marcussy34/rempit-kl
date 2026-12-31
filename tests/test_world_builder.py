@@ -25,8 +25,8 @@ KL_LANDMARKS_GEO = {
     "KL Tower": (3.1528, 101.7038),
     "Dataran Merdeka": (3.1488, 101.6937),
     "Kampung Baru": (3.1620, 101.7060),
-    "TRX": (3.1422, 101.7189),
-    "Merdeka 118": (3.1413, 101.7007),
+    "TRX": (3.14181, 101.71869),
+    "Merdeka 118": (3.14161, 101.70068),
 }
 
 
@@ -466,5 +466,537 @@ def test_self_intersecting_building_polygon_repaired_before_intersects() -> None
     assert len(buildings) == 1
     assert buildings[0]["name"] == "Bowtie Test"
     assert buildings[0]["h"] == pytest.approx(15.0)
+
+
+def _rect_way_elements(
+    way_id: int,
+    node_base_id: int,
+    cx: float,
+    cz: float,
+    half_w: float,
+    half_d: float,
+    tags: dict[str, str],
+) -> tuple[list[dict[str, object]], dict[str, object]]:
+    """Build synthetic OSM node + closed rectangular way elements around local (cx, cz) metres."""
+    corners_xz = [
+        (cx - half_w, cz - half_d),
+        (cx + half_w, cz - half_d),
+        (cx + half_w, cz + half_d),
+        (cx - half_w, cz + half_d),
+    ]
+    nodes = [
+        {
+            "type": "node",
+            "id": node_base_id + idx,
+            "lat": world_config.to_lat(z),
+            "lon": world_config.to_lon(x),
+        }
+        for idx, (x, z) in enumerate(corners_xz)
+    ]
+    ring_ids = [node_base_id + i for i in range(4)] + [node_base_id]
+    way = {"type": "way", "id": way_id, "nodes": ring_ids, "tags": tags}
+    return nodes, way
+
+
+def test_building_parts_and_malformed_min_height() -> None:
+    """Valid building:part tiers replace >=50% covered parents, fix malformed min_height, and fall back when <50%."""
+    elements: list[dict[str, object]] = []
+
+    # Scenario A: 40x40 m parent building at (40, -40) with 2 parts covering 100% of parent footprint.
+    n_p1, w_p1 = _rect_way_elements(
+        2000,
+        20000,
+        40.0,
+        -40.0,
+        20.0,
+        20.0,
+        {"building": "commercial", "height": "24", "name": "Stepped KL Tower"},
+    )
+    # Part 1 covers west 24x40 m (60% of parent) with valid min_height 15 < height 60 and hex colour.
+    n_c1, w_c1 = _rect_way_elements(
+        2001,
+        20010,
+        32.0,
+        -40.0,
+        12.0,
+        20.0,
+        {
+            "building:part": "yes",
+            "min_height": "15",
+            "height": "60",
+            "building:colour": "#c8d4dc",
+            "building:material": "glass",
+            "roof:shape": "flat",
+        },
+    )
+    # Part 2 covers east 16x40 m (40% of parent) with malformed min_height 50 >= height 20.
+    n_c2, w_c2 = _rect_way_elements(
+        2002,
+        20020,
+        52.0,
+        -40.0,
+        8.0,
+        20.0,
+        {
+            "building:part": "yes",
+            "min_height": "50",
+            "height": "20",
+        },
+    )
+    # Nearby shop node within 12 m of Part 2 eastern wall (x = 60 -> shop at x = 66, z = -40).
+    shop_node = {
+        "type": "node",
+        "id": 20099,
+        "lat": world_config.to_lat(-40.0),
+        "lon": world_config.to_lon(66.0),
+        "tags": {"shop": "convenience", "name": "Kedai Runcit"},
+    }
+
+    # Scenario B: 40x40 m parent building at (-80, -40) with tiny 10x10 m part (6.25% < 50% coverage).
+    n_p2, w_p2 = _rect_way_elements(
+        2100,
+        21000,
+        -80.0,
+        -40.0,
+        20.0,
+        20.0,
+        {"building": "office", "height": "32", "name": "Fallback Parent"},
+    )
+    n_c3, w_c3 = _rect_way_elements(
+        2101,
+        21010,
+        -80.0,
+        -40.0,
+        5.0,
+        5.0,
+        {"building:part": "yes", "height": "48"},
+    )
+
+    elements.extend(n_p1 + n_c1 + n_c2 + [shop_node] + n_p2 + n_c3 + [w_p1, w_c1, w_c2, w_p2, w_c3])
+    _city, chunks = world_build.build_world_data({"elements": elements})
+    buildings = [b for ch in chunks.values() for b in ch["buildings"]]
+
+    stepped = [b for b in buildings if b.get("name") == "Stepped KL Tower"]
+    assert len(stepped) == 2
+    tall_part = next(b for b in stepped if b["h"] == pytest.approx(60.0))
+    assert tall_part.get("minH") == pytest.approx(15.0)
+    assert tall_part.get("color") == "#c8d4dc"
+    assert tall_part.get("material") == "glass"
+    assert tall_part.get("roofShape") == "flat"
+
+    low_part = next(b for b in stepped if b["h"] == pytest.approx(20.0))
+    low_min_h = low_part.get("minH", 0.0)
+    assert math.isfinite(low_min_h)
+    assert 0.0 <= low_min_h < low_part["h"]
+    assert low_part.get("hasShops") is True
+
+    fallback = [b for b in buildings if b.get("name") == "Fallback Parent"]
+    assert len(fallback) == 1
+    assert fallback[0]["h"] == pytest.approx(32.0)
+
+
+def test_continuous_sidewalks_and_junction_setbacks() -> None:
+    """Intersecting primary/secondary roads emit hole-free sidewalks outside roads and finite sa/sb setbacks."""
+    from shapely.geometry import LineString, Polygon
+
+    # Build a closed 120x120 m city block loop with extending primary/secondary arms and a signal at (60, 60).
+    coords = {
+        3001: (20.0, 60.0),
+        3002: (60.0, 60.0),
+        3003: (180.0, 60.0),
+        3004: (220.0, 60.0),
+        3005: (60.0, 20.0),
+        3006: (60.0, 180.0),
+        3007: (60.0, 220.0),
+        3008: (180.0, 180.0),
+    }
+    nodes = [
+        {
+            "type": "node",
+            "id": nid,
+            "lat": world_config.to_lat(z),
+            "lon": world_config.to_lon(x),
+            **({"tags": {"highway": "traffic_signals"}} if nid == 3002 else {}),
+        }
+        for nid, (x, z) in coords.items()
+    ]
+    ways = [
+        {
+            "type": "way",
+            "id": 3101,
+            "nodes": [3001, 3002, 3003, 3004],
+            "tags": {"highway": "primary", "lanes": "4", "name": "Jalan Utama"},
+        },
+        {
+            "type": "way",
+            "id": 3102,
+            "nodes": [3005, 3002, 3006, 3007],
+            "tags": {"highway": "secondary", "lanes": "2", "name": "Jalan Silang"},
+        },
+        {
+            "type": "way",
+            "id": 3103,
+            "nodes": [3003, 3008, 3006],
+            "tags": {"highway": "secondary", "lanes": "2", "name": "Jalan Gelung"},
+        },
+    ]
+
+    city, chunks = world_build.build_world_data({"elements": nodes + ways})
+    assert "0_0" in chunks
+    ch = chunks["0_0"]
+    assert len(ch["sidewalks"]) >= 2
+
+    # Build slightly inset core road ribbons to verify sidewalks never bridge over road asphalt.
+    road_cores = [
+        LineString([(p[0], p[2]) for p in e["pts"]]).buffer(max(0.8, e["width"] * 0.5 - 0.6))
+        for e in city["edges"]
+    ]
+    for sw_pts in ch["sidewalks"]:
+        assert len(sw_pts) >= 3
+        poly = Polygon(sw_pts)
+        assert poly.is_valid and not poly.is_empty
+        assert len(poly.interiors) == 0
+        for rc in road_cores:
+            assert poly.intersection(rc).area < 1.0
+
+    # Verify finite sa/sb setbacks on both city edges and chunk road segments, plus signalA/signalB flags.
+    assert len(city["edges"]) >= 5
+    saw_positive_setback = False
+    for edge in city["edges"]:
+        edge_len = sum(
+            math.hypot(x2 - x1, z2 - z1)
+            for (x1, _y1, z1), (x2, _y2, z2) in zip(edge["pts"], edge["pts"][1:])
+        )
+        sa = edge.get("sa")
+        sb = edge.get("sb")
+        assert sa is not None and sb is not None
+        assert math.isfinite(sa) and math.isfinite(sb)
+        assert sa >= 0.0 and sb >= 0.0
+        assert sa + sb < edge_len
+        if edge["a"] == 3002:
+            assert sa > 2.0
+            saw_positive_setback = True
+        if edge["b"] == 3002:
+            assert sb > 2.0
+            saw_positive_setback = True
+    assert saw_positive_setback
+
+    saw_signal_flag = False
+    for seg in ch["roads"]:
+        seg_len = sum(
+            math.hypot(x2 - x1, z2 - z1)
+            for (x1, _y1, z1), (x2, _y2, z2) in zip(seg["pts"], seg["pts"][1:])
+        )
+        assert seg["sa"] >= 0.0 and seg["sb"] >= 0.0
+        assert seg["sa"] + seg["sb"] < seg_len
+        if seg.get("signalA") or seg.get("signalB"):
+            saw_signal_flag = True
+    assert saw_signal_flag
+
+
+def test_exact_footprint_suppression_preserves_neighbors_and_keeps_1to1_malls() -> None:
+    """1:1 malls stay with heroTag, exact hero tower footprints suppress, and 45 m neighbors survive."""
+    elements: list[dict[str, object]] = []
+    specs = [
+        # 1:1 malls that must STAY rendered and colliding with heroTag.
+        (4001, 40010, 71.8, 28.1, 35.0, 40.0, {"building": "retail", "height": "28", "name": "Lot 10"}),
+        (
+            4002,
+            40020,
+            235.8,
+            -261.3,
+            60.0,
+            50.0,
+            {"building": "retail", "height": "30", "name": "Pavilion Kuala Lumpur"},
+        ),
+        (
+            4003,
+            40030,
+            99.0,
+            -1198.8,
+            60.0,
+            55.0,
+            {"building": "yes", "shop": "mall", "height": "30", "name": "Suria KLCC"},
+        ),
+        # Exact freestanding hero footprints that must be SUPPRESSED.
+        (
+            4004,
+            40040,
+            821.4,
+            529.7,
+            28.0,
+            28.0,
+            {"building": "office", "height": "453.6", "name": "The Exchange 106"},
+        ),
+        (
+            4005,
+            40050,
+            -1180.4,
+            551.6,
+            22.0,
+            22.0,
+            {
+                "building": "office",
+                "height": "678.9",
+                "name": "Menara Merdeka Maybank",
+                "alt_name": "Merdeka 118",
+            },
+        ),
+        (
+            4006,
+            40060,
+            21.2,
+            58.4,
+            15.0,
+            25.0,
+            {"building": "train_station", "ref": "MR6", "name": "MR6 Bukit Bintang"},
+        ),
+        (
+            4007,
+            40070,
+            50.1,
+            -1256.7,
+            24.0,
+            24.0,
+            {"building": "office", "height": "451.9", "name": "Menara Berkembar Petronas"},
+        ),
+        (
+            4008,
+            40080,
+            -838.7,
+            -691.8,
+            20.0,
+            20.0,
+            {"building": "yes", "height": "9", "wikipedia": "en:Kuala Lumpur Tower"},
+        ),
+        (
+            4009,
+            40090,
+            -1864.4,
+            -183.0,
+            18.0,
+            45.0,
+            {"building": "public", "building:levels": "4", "name": "Bangunan Sultan Abdul Samad"},
+        ),
+        # Real neighbors only 45 m away from suppressed hero centroids that MUST survive!
+        (
+            4010,
+            40100,
+            821.4 + 45.0,
+            529.7,
+            10.0,
+            10.0,
+            {"building": "hotel", "height": "90", "name": "Neighbor TRX Hotel"},
+        ),
+        (
+            4011,
+            40110,
+            -1180.4 + 45.0,
+            551.6,
+            10.0,
+            10.0,
+            {"building": "commercial", "height": "40", "name": "Neighbor Merdeka Annex"},
+        ),
+    ]
+    for wid, nbase, cx, cz, hw, hd, tags in specs:
+        nds, way = _rect_way_elements(wid, nbase, cx, cz, hw, hd, tags)
+        elements.extend(nds)
+        elements.append(way)
+
+    city, chunks = world_build.build_world_data({"elements": elements})
+    buildings = [b for ch in chunks.values() for b in ch["buildings"]]
+    by_name = {b.get("name"): b for b in buildings if b.get("name")}
+
+    assert "Lot 10" in by_name and by_name["Lot 10"].get("heroTag") == "lot10"
+    assert (
+        "Pavilion Kuala Lumpur" in by_name
+        and by_name["Pavilion Kuala Lumpur"].get("heroTag") == "pavilion"
+    )
+    assert "Suria KLCC" in by_name and by_name["Suria KLCC"].get("heroTag") == "suria_klcc"
+
+    assert "Neighbor TRX Hotel" in by_name
+    assert "Neighbor Merdeka Annex" in by_name
+
+    for suppressed_name in (
+        "The Exchange 106",
+        "Menara Merdeka Maybank",
+        "MR6 Bukit Bintang",
+        "Menara Berkembar Petronas",
+        "Bangunan Sultan Abdul Samad",
+    ):
+        assert suppressed_name not in by_name
+    # Unnamed KL Tower base must also be suppressed.
+    assert not any(
+        math.hypot(b["pts"][0][0] - (-838.7), b["pts"][0][1] - (-691.8)) < 35.0 for b in buildings
+    )
+
+    hero_colliders = city.get("heroColliders")
+    assert isinstance(hero_colliders, list) and len(hero_colliders) >= 5
+    collider_ids = {hc["id"] for hc in hero_colliders}
+    assert {"kl_tower", "merdeka_118", "trx", "sultan_abdul_samad"}.issubset(collider_ids)
+    assert any(cid.startswith("petronas") for cid in collider_ids)
+
+
+def test_bus_stop_tree_and_station_props_emitted() -> None:
+    """OSM bus_stop, tree, and station nodes deduplicate, snap bus_stop to kerb, and carry station name."""
+    nodes = [
+        {"type": "node", "id": 5001, "lat": world_config.to_lat(20.0), "lon": world_config.to_lon(10.0)},
+        {"type": "node", "id": 5002, "lat": world_config.to_lat(20.0), "lon": world_config.to_lon(150.0)},
+        # Two duplicate bus stops 6 m apart beside the road (z = 29, road centerline at z = 20).
+        {
+            "type": "node",
+            "id": 5010,
+            "lat": world_config.to_lat(29.0),
+            "lon": world_config.to_lon(60.0),
+            "tags": {"highway": "bus_stop", "name": "KL86 Bukit Bintang"},
+        },
+        {
+            "type": "node",
+            "id": 5011,
+            "lat": world_config.to_lat(29.5),
+            "lon": world_config.to_lon(65.0),
+            "tags": {"highway": "bus_stop", "name": "KL86 Bukit Bintang Platform"},
+        },
+        # Two duplicate trees 2 m apart + one distinct tree 25 m away (well off road asphalt).
+        {
+            "type": "node",
+            "id": 5020,
+            "lat": world_config.to_lat(42.0),
+            "lon": world_config.to_lon(40.0),
+            "tags": {"natural": "tree"},
+        },
+        {
+            "type": "node",
+            "id": 5021,
+            "lat": world_config.to_lat(42.5),
+            "lon": world_config.to_lon(41.5),
+            "tags": {"natural": "tree"},
+        },
+        {
+            "type": "node",
+            "id": 5022,
+            "lat": world_config.to_lat(42.0),
+            "lon": world_config.to_lon(70.0),
+            "tags": {"natural": "tree"},
+        },
+        # Two duplicate station/stop entrances 15 m apart (< 35 m dedup threshold).
+        {
+            "type": "node",
+            "id": 5030,
+            "lat": world_config.to_lat(35.0),
+            "lon": world_config.to_lon(110.0),
+            "tags": {"railway": "station", "name": "Bukit Bintang MRT"},
+        },
+        {
+            "type": "node",
+            "id": 5031,
+            "lat": world_config.to_lat(36.0),
+            "lon": world_config.to_lon(122.0),
+            "tags": {"railway": "stop", "name": "Bukit Bintang MRT Stop"},
+        },
+    ]
+    ways = [
+        {
+            "type": "way",
+            "id": 5100,
+            "nodes": [5001, 5002],
+            "tags": {"highway": "primary", "lanes": "4", "name": "Jalan Bukit Bintang"},
+        }
+    ]
+
+    city, chunks = world_build.build_world_data({"elements": nodes + ways})
+    all_props = [p for ch in chunks.values() for p in ch["props"]]
+    bus_props = [p for p in all_props if p["kind"] == "bus_stop"]
+    tree_props = [p for p in all_props if p["kind"] == "tree"]
+    station_props = [p for p in all_props if p["kind"] == "station"]
+
+    assert len(bus_props) == 1
+    assert len(tree_props) == 2
+    assert len(station_props) == 1
+
+    road_half_w = city["edges"][0]["width"] * 0.5
+    # Bus stop must snap cleanly to the road kerb (~half_w + 1.2 m from road centerline z = 20).
+    dist_from_centerline = abs(bus_props[0]["z"] - 20.0)
+    assert road_half_w + 0.3 <= dist_from_centerline <= road_half_w + 2.8
+
+    assert station_props[0].get("name") == "Bukit Bintang MRT"
+    assert city.get("busStops") == bus_props
+    assert city.get("stations") == station_props
+
+
+def test_compiled_kl_binaries_stay_under_budget() -> None:
+    """Compiled city.bin + blocks.bin stay < 2.8 MB, 0_0 is first, anchors align, and sidewalks cover BB & KLCC."""
+    from shapely.geometry import Polygon
+
+    city_path = ROOT / "public" / "world" / "city.bin"
+    blocks_path = ROOT / "public" / "world" / "blocks.bin"
+    cache_path = ROOT / ".cache" / "osm" / "kl_raw.json"
+
+    assert city_path.exists() and blocks_path.exists()
+    combined_bytes = city_path.stat().st_size + blocks_path.stat().st_size
+    assert combined_bytes < int(2.8 * 1024 * 1024)
+
+    city = json.loads(gzip.decompress(city_path.read_bytes()).decode("utf-8"))
+    blob = blocks_path.read_bytes()
+    magic, index_len = struct.unpack_from("<II", blob, 0)
+    assert magic == 0x31574C4B
+    index = json.loads(blob[8 : 8 + index_len].decode("utf-8"))
+    assert index[0][0] == "0_0"
+
+    chunks: dict[str, dict[str, object]] = {}
+    offset = 8 + index_len
+    for key, byte_len in index:
+        chunks[key] = json.loads(gzip.decompress(blob[offset : offset + byte_len]).decode("utf-8"))
+        offset += byte_len
+
+    # Bukit Bintang (0_0) and KLCC (0_-4 / 0_-5) chunks must have hole-free continuous sidewalks.
+    for required_key in ("0_0", "0_-4"):
+        assert required_key in chunks
+        sws = chunks[required_key]["sidewalks"]
+        assert isinstance(sws, list) and len(sws) >= 2
+        for pts in sws:
+            poly = Polygon(pts)
+            assert poly.is_valid and len(poly.interiors) == 0
+
+    assert len(city.get("busStops", [])) >= 10
+    assert len(city.get("stations", [])) >= 5
+    assert len(city.get("heroColliders", [])) >= 5
+
+    # Verify trx and merdeka_118 landmark anchors sit within 10 m of real OSM footprints in kl_raw.json.
+    assert cache_path.exists()
+    raw = json.loads(cache_path.read_text(encoding="utf-8"))
+    nodes_xy = {
+        el["id"]: (world_config.to_x(el["lon"]), world_config.to_z(el["lat"]))
+        for el in raw["elements"]
+        if el.get("type") == "node" and "lat" in el and "lon" in el
+    }
+    osm_centroids: dict[str, tuple[float, float]] = {}
+    for el in raw["elements"]:
+        if el.get("type") != "way":
+            continue
+        tags = el.get("tags") or {}
+        if "building" not in tags:
+            continue
+        label = " ".join(
+            str(tags.get(k, "")) for k in ("name", "name:en", "alt_name", "old_name")
+        ).lower()
+        pts = [nodes_xy[nid] for nid in el.get("nodes", []) if nid in nodes_xy]
+        if len(pts) < 4:
+            continue
+        poly = Polygon(pts)
+        if not poly.is_valid:
+            poly = poly.buffer(0)
+        if "the exchange 106" in label and poly.area > 1500:
+            osm_centroids["trx"] = (poly.centroid.x, poly.centroid.y)
+        elif ("merdeka 118" in label and "mosque" not in label and tags.get("wikidata") == "Q7969454") or (
+            tags.get("building:levels") == "118"
+        ):
+            osm_centroids["merdeka_118"] = (poly.centroid.x, poly.centroid.y)
+
+    assert "trx" in osm_centroids and "merdeka_118" in osm_centroids
+    lm_by_id = {lm["id"]: lm for lm in city["landmarks"]}
+    for lid, (ox, oz) in osm_centroids.items():
+        dist = math.hypot(lm_by_id[lid]["x"] - ox, lm_by_id[lid]["z"] - oz)
+        assert dist < 10.0, f"{lid} anchor drifted {dist:.2f} m from real OSM centroid"
 
 

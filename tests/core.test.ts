@@ -19,6 +19,8 @@ import {
 } from '../src/core/shared.ts';
 import { EventBus } from '../src/core/events.ts';
 import { createInput } from '../src/core/input.ts';
+import { createPostPipeline } from '../src/world/post.ts';
+import { createSky } from '../src/world/sky.ts';
 
 type KeyListener = (event: { code: string; repeat?: boolean; preventDefault?: () => void }) => void;
 
@@ -246,5 +248,150 @@ describe('createInput', () => {
     expect(input.consumePress('interact')).toBe(false);
 
     input.dispose();
+  });
+});
+
+function createMockRenderer(width = 1280, height = 720, pixelRatio = 1) {
+  let renderTarget: THREE.WebGLRenderTarget | null = null;
+  let clearAlpha = 1;
+  const clearColor = new THREE.Color(0x000000);
+  const renderer = {
+    autoClear: true,
+    autoClearColor: true,
+    autoClearDepth: true,
+    autoClearStencil: true,
+    outputColorSpace: THREE.SRGBColorSpace,
+    toneMapping: THREE.ACESFilmicToneMapping,
+    toneMappingExposure: 1.08,
+    shadowMap: { enabled: false, type: THREE.PCFShadowMap },
+    render: vi.fn(),
+    clear: vi.fn(),
+    clearDepth: vi.fn(),
+    getSize: vi.fn((target: THREE.Vector2) => target.set(width, height)),
+    getPixelRatio: vi.fn(() => pixelRatio),
+    getRenderTarget: vi.fn(() => renderTarget),
+    setRenderTarget: vi.fn((rt: THREE.WebGLRenderTarget | null) => {
+      renderTarget = rt;
+    }),
+    getClearColor: vi.fn((target: THREE.Color) => target.copy(clearColor)),
+    setClearColor: vi.fn((color: THREE.ColorRepresentation, alpha?: number) => {
+      clearColor.set(color);
+      if (alpha !== undefined) clearAlpha = alpha;
+    }),
+    getClearAlpha: vi.fn(() => clearAlpha),
+    setClearAlpha: vi.fn((alpha: number) => {
+      clearAlpha = alpha;
+    }),
+    getContext: vi.fn(() => null),
+    state: { buffers: { stencil: { setFunc: vi.fn() } } },
+  };
+  return renderer;
+}
+
+describe('createPostPipeline', () => {
+  it('bypasses post-processing on low quality and renders directly without extra FBOs', () => {
+    const renderer = createMockRenderer(390, 844, 1.5);
+    const scene = new THREE.Scene();
+    const camera = new THREE.PerspectiveCamera(58, 390 / 844, 0.1, 1000);
+
+    const post = createPostPipeline(
+      renderer as unknown as THREE.WebGLRenderer,
+      scene,
+      camera,
+      QUALITY.low,
+    );
+
+    expect(post.enabled).toBe(false);
+    post.render();
+    expect(renderer.render).toHaveBeenCalledTimes(1);
+    expect(renderer.render).toHaveBeenCalledWith(scene, camera);
+    expect(renderer.setRenderTarget).not.toHaveBeenCalled();
+
+    expect(() => post.resize(844, 390)).not.toThrow();
+    expect(() => post.dispose()).not.toThrow();
+  });
+
+  it('enables composer bloom on high quality, resizes, and disposes cleanly', () => {
+    const renderer = createMockRenderer(1440, 900, 2);
+    const scene = new THREE.Scene();
+    const camera = new THREE.PerspectiveCamera(58, 1440 / 900, 0.1, 2000);
+    const prevNight = G.uNight.value;
+
+    const post = createPostPipeline(
+      renderer as unknown as THREE.WebGLRenderer,
+      scene,
+      camera,
+      QUALITY.high,
+    );
+
+    try {
+      expect(post.enabled).toBe(true);
+
+      // Daytime render path executes composer passes into offscreen targets then screen.
+      G.uNight.value = 0;
+      post.render();
+      expect(renderer.render).toHaveBeenCalled();
+      expect(renderer.setRenderTarget).toHaveBeenCalled();
+
+      // Night render path runs cleanly with updated bloom curve.
+      const callsBeforeNight = renderer.render.mock.calls.length;
+      G.uNight.value = 1;
+      post.render();
+      expect(renderer.render.mock.calls.length).toBeGreaterThan(callsBeforeNight);
+
+      expect(() => post.resize(1920, 1080)).not.toThrow();
+      expect(() => post.dispose()).not.toThrow();
+      // Repeated dispose stays safe and idempotent.
+      expect(() => post.dispose()).not.toThrow();
+    } finally {
+      G.uNight.value = prevNight;
+    }
+  });
+});
+
+describe('createSky warm tropical lighting and aerial haze', () => {
+  it('initializes warm 15:45 afternoon sun, creamy hemisphere bounce, and day/dusk/night fog', () => {
+    const renderer = createMockRenderer(1440, 900, 1);
+    const scene = new THREE.Scene();
+    const sky = createSky(scene, renderer as unknown as THREE.WebGLRenderer, QUALITY.high);
+
+    try {
+      const sun = scene.children.find((o) => o instanceof THREE.DirectionalLight) as THREE.DirectionalLight;
+      const hemi = scene.children.find((o) => o instanceof THREE.HemisphereLight) as THREE.HemisphereLight;
+      const fog = scene.fog as THREE.FogExp2;
+
+      expect(sun).toBeDefined();
+      expect(hemi).toBeDefined();
+      expect(fog).toBeInstanceOf(THREE.FogExp2);
+
+      // Default 15:45 tropical daylight values.
+      expect(sun.color.getHex()).toBe(0xfff1d4);
+      expect(sun.intensity).toBeCloseTo(2.85, 2);
+      expect(hemi.color.getHex()).toBe(0x9ecaff);
+      expect(hemi.groundColor.getHex()).toBe(0x8c7b68);
+      expect(hemi.intensity).toBeCloseTo(1.32, 2);
+      expect(fog.color.getHex()).toBe(0xc6d9ea);
+      expect(fog.density).toBeCloseTo(0.00046, 5);
+
+      // Dusk 18:45 lilac-rose aerial haze.
+      sky.setHour(18.75);
+      expect(fog.color.getHex()).toBe(0x6b5068);
+
+      // Night 21:30 deep indigo haze.
+      sky.setHour(21.5);
+      expect(fog.color.getHex()).toBe(0x14192b);
+    } finally {
+      sky.dispose();
+    }
+
+    // Mobile quality uses denser daytime fog to match shorter draw distance.
+    const mobileScene = new THREE.Scene();
+    const mobileSky = createSky(mobileScene, renderer as unknown as THREE.WebGLRenderer, QUALITY.low);
+    try {
+      const mobileFog = mobileScene.fog as THREE.FogExp2;
+      expect(mobileFog.density).toBeCloseTo(0.00082, 5);
+    } finally {
+      mobileSky.dispose();
+    }
   });
 });

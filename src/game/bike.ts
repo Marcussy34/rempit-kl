@@ -334,6 +334,8 @@ export function createBike(g: BikeHost): BikeController {
     state.heading = wrapAngle(heading);
     state.y = y ?? g.world.groundY(x, z, state.y);
     prevY = state.y;
+    state.grounded = true;
+    state.onElevated = state.y > 0.35;
     state.vx = 0;
     state.vz = 0;
     state.speed = 0;
@@ -439,6 +441,9 @@ export function createBike(g: BikeHost): BikeController {
       state.vz *= decel;
       state.x += state.vx * dt;
       state.z += state.vz * dt;
+      const crashGroundY = g.world.groundY(state.x, state.z, prevY);
+      state.y = damp(prevY, crashGroundY, 24, dt);
+      prevY = state.y;
       resolveWorldCollisions();
       state.speed = Math.hypot(state.vx, state.vz);
       state.kmh = state.speed * 3.6;
@@ -559,11 +564,14 @@ export function createBike(g: BikeHost): BikeController {
       state.x += state.vx * subDt;
       state.z += state.vz * subDt;
 
-      // Ground height tracking across elevated flyovers and recessed Klang river.
+      // Ground height tracking across smooth 0.14 m kerbs, elevated flyovers, and recessed Klang river.
       const nextY = g.world.groundY(state.x, state.z, prevY);
-      state.grounded = nextY >= prevY - 0.8;
+      const deltaY = nextY - prevY;
+      const isKerbStep = Math.abs(deltaY) <= 0.25;
+      state.grounded = isKerbStep || nextY >= prevY - 0.8;
       state.onElevated = nextY > 0.35;
-      state.y = damp(prevY, nextY, nextY > prevY ? 28 : 14, subDt);
+      const yLambda = isKerbStep ? (deltaY >= 0 ? 34 : 28) : (deltaY > 0 ? 28 : 14);
+      state.y = damp(prevY, nextY, yLambda, subDt);
       prevY = state.y;
 
       resolveWorldCollisions();

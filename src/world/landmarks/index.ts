@@ -16,9 +16,12 @@ import { buildTRX } from './trx.ts';
 export interface LandmarksSystem {
   group: THREE.Group;
   anchors: LandmarkAnchor[];
-  update(dt: number): void;
+  update(dt: number, playerX?: number, playerZ?: number): void;
   dispose(): void;
 }
+
+// Tall skyline towers stay visible citywide; low-rise street landmarks cull beyond drawDist + margin.
+const SKYLINE_LANDMARK_IDS = new Set(['petronas', 'kl_tower', 'merdeka_118', 'trx']);
 
 const BUILDERS: Record<
   string,
@@ -143,23 +146,31 @@ export function createLandmarks(
 ): LandmarksSystem {
   const group = new THREE.Group();
   group.name = 'kl-landmarks';
-  const built: LandmarkBuildResult[] = [];
+  const built: Array<{ anchor: LandmarkAnchor; res: LandmarkBuildResult; alwaysVisible: boolean }> = [];
   const mergedGeos: THREE.BufferGeometry[] = [];
+  const cullDistSq = Math.pow(quality.drawDist + 160, 2);
 
   for (const anchor of city.landmarks) {
     const fn = BUILDERS[anchor.id];
     if (!fn) continue;
     const res = fn(anchor, quality, scans);
-    built.push(res);
+    built.push({ anchor, res, alwaysVisible: SKYLINE_LANDMARK_IDS.has(anchor.id) });
     group.add(res.group);
     mergedGeos.push(...batchLandmarkMeshes(res.group));
   }
 
   scene.add(group);
 
-  function update(dt: number): void {
-    for (const b of built) {
-      b.update?.(dt);
+  function update(dt: number, playerX?: number, playerZ?: number): void {
+    for (const entry of built) {
+      if (!entry.alwaysVisible && playerX !== undefined && playerZ !== undefined) {
+        const dx = entry.anchor.x - playerX;
+        const dz = entry.anchor.z - playerZ;
+        entry.res.group.visible = dx * dx + dz * dz <= cullDistSq;
+      }
+      if (entry.res.group.visible) {
+        entry.res.update?.(dt);
+      }
     }
   }
 
@@ -171,8 +182,8 @@ export function createLandmarks(
         g.dispose();
       }
     }
-    for (const b of built) {
-      b.dispose();
+    for (const entry of built) {
+      entry.res.dispose();
     }
     scene.remove(group);
   }

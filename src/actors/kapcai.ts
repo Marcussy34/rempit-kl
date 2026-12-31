@@ -1,6 +1,11 @@
 import * as THREE from 'three';
 import { clamp } from '../core/shared.ts';
 import type { KapcaiStyle, QualityConfig } from '../core/types.ts';
+import {
+  createVehiclePbrMaterial,
+  loadVehicleAsset,
+  type VehicleMaterialHandle,
+} from './vehicle_models.ts';
 
 export type { KapcaiStyle };
 
@@ -162,11 +167,11 @@ function buildLoftedTorso(radialSeg = 20): THREE.BufferGeometry {
     [0.0, 0.132, 0.095, -0.008],
     [0.055, 0.128, 0.094, -0.004],
     [0.14, 0.134, 0.098, 0.004],
-    [0.24, 0.152, 0.108, 0.01],
-    [0.34, 0.174, 0.114, 0.008],
-    [0.425, 0.184, 0.108, -0.002],
-    [0.472, 0.142, 0.088, -0.006],
-    [0.49, 0.085, 0.078, -0.002],
+    [0.24, 0.154, 0.108, 0.01],
+    [0.34, 0.180, 0.116, 0.008],
+    [0.425, 0.196, 0.112, -0.002],
+    [0.472, 0.148, 0.090, -0.006],
+    [0.49, 0.086, 0.078, -0.002],
   ];
 
   const pos: number[] = [];
@@ -228,7 +233,7 @@ function buildLoftedTorso(radialSeg = 20): THREE.BufferGeometry {
   return geo;
 }
 
-// Builds a contoured unit-height limb centered on y = 0 (-0.5 to +0.5) for stretch IK.
+// Builds a contoured unit-height limb centered on y = 0 (-0.5 distal to +0.5 proximal) with rounded caps.
 function buildTaperedLimbGeo(
   rTop: number,
   rMid: number,
@@ -236,13 +241,15 @@ function buildTaperedLimbGeo(
   seg = 12,
 ): THREE.BufferGeometry {
   const pts: THREE.Vector2[] = [
-    new THREE.Vector2(rBot * 0.72, -0.5),
-    new THREE.Vector2(rBot, -0.45),
-    new THREE.Vector2(rBot * 1.06 + (rMid - rBot) * 0.25, -0.22),
-    new THREE.Vector2(rMid, 0.04),
+    new THREE.Vector2(0.0, -0.535),
+    new THREE.Vector2(rBot * 0.72, -0.50),
+    new THREE.Vector2(rBot, -0.44),
+    new THREE.Vector2(rBot * 1.04 + (rMid - rBot) * 0.25, -0.20),
+    new THREE.Vector2(rMid, 0.06),
     new THREE.Vector2(rTop * 1.02, 0.34),
-    new THREE.Vector2(rTop, 0.45),
-    new THREE.Vector2(rTop * 0.72, 0.5),
+    new THREE.Vector2(rTop, 0.46),
+    new THREE.Vector2(rTop * 0.74, 0.51),
+    new THREE.Vector2(0.0, 0.545),
   ];
   const geo = new THREE.LatheGeometry(pts, seg);
   geo.computeVertexNormals();
@@ -596,6 +603,28 @@ function makeLiveryTexture(
   return tex;
 }
 
+// Soft radial dark ground contact shadow texture grounding the bike on asphalt.
+function makeContactShadowTexture(): THREE.CanvasTexture | null {
+  if (typeof document === 'undefined') return null;
+  const canvas = document.createElement('canvas');
+  canvas.width = 64;
+  canvas.height = 64;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return null;
+
+  const grad = ctx.createRadialGradient(32, 32, 4, 32, 32, 31);
+  grad.addColorStop(0.0, 'rgba(4, 6, 10, 0.88)');
+  grad.addColorStop(0.45, 'rgba(4, 6, 10, 0.58)');
+  grad.addColorStop(0.78, 'rgba(4, 6, 10, 0.18)');
+  grad.addColorStop(1.0, 'rgba(4, 6, 10, 0.0)');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, 64, 64);
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.needsUpdate = true;
+  return tex;
+}
+
 // Builds a smooth helical coil spring geometry along local Y.
 function buildCoilSpringGeo(radius: number, len: number, turns: number, wireR: number, seg: number): THREE.BufferGeometry {
   const pts: THREE.Vector3[] = [];
@@ -653,7 +682,7 @@ function solveTwoBoneIK(
     .addScaledVector(_vPerp, h);
 }
 
-// Places and stretches a unit-Y limb instance cleanly from point a to point b (zero allocs).
+// Places and stretches a unit-Y limb instance cleanly from proximal a (+0.5) to distal b (-0.5).
 const _limbDummy = new THREE.Object3D();
 function placeLimbInst(
   inst: THREE.InstancedMesh,
@@ -662,7 +691,7 @@ function placeLimbInst(
   b: THREE.Vector3,
 ): void {
   _vMid.addVectors(a, b).multiplyScalar(0.5);
-  _vDir.subVectors(b, a);
+  _vDir.subVectors(a, b);
   const len = Math.max(0.01, _vDir.length());
   _vDir.multiplyScalar(1 / len);
   _quat.setFromUnitVectors(_up, _vDir);
@@ -683,7 +712,8 @@ function buildWheelMesh(
   castDetail: boolean,
 ): THREE.Group {
   const wheel = new THREE.Group();
-  const tubeR = isRear ? 0.054 : 0.045;
+  // Rear tire widened ~12% for substantial chase-view presence.
+  const tubeR = isRear ? 0.061 : 0.045;
   const ringR = WHEEL_R - tubeR;
 
   const tire = new THREE.Mesh(
@@ -699,7 +729,7 @@ function buildWheelMesh(
     placed(new THREE.TorusGeometry(ringR - 0.036, 0.018, 8, segRadial), 0, 0, 0, 0, Math.PI / 2, 0),
   );
   rimParts.push(
-    placed(new THREE.CylinderGeometry(0.048, 0.048, isRear ? 0.115 : 0.098, 12), 0, 0, 0, 0, 0, Math.PI / 2),
+    placed(new THREE.CylinderGeometry(0.048, 0.048, isRear ? 0.129 : 0.098, 12), 0, 0, 0, 0, 0, Math.PI / 2),
   );
   // Iconic sculpted 5-spoke split Y15ZR alloy wheel design.
   for (let i = 0; i < 5; i++) {
@@ -709,7 +739,7 @@ function buildWheelMesh(
       const ang = baseAng + sOff;
       rimParts.push(
         placed(
-          new THREE.BoxGeometry(isRear ? 0.022 : 0.018, ringR - 0.046, 0.014),
+          new THREE.BoxGeometry(isRear ? 0.025 : 0.018, ringR - 0.046, 0.014),
           0,
           Math.cos(ang) * midR,
           Math.sin(ang) * midR,
@@ -727,7 +757,7 @@ function buildWheelMesh(
   // Floating-look brake disc rotor ring + rear sprocket.
   const steelParts: THREE.BufferGeometry[] = [];
   const discR = isRear ? 0.105 : 0.128;
-  const discX = isRear ? -0.068 : -0.056;
+  const discX = isRear ? -0.075 : -0.056;
   steelParts.push(
     placed(new THREE.TorusGeometry(discR - 0.018, 0.016, 6, 20), discX, 0, 0, 0, Math.PI / 2, 0),
   );
@@ -739,7 +769,7 @@ function buildWheelMesh(
   }
   if (isRear) {
     steelParts.push(
-      placed(new THREE.CylinderGeometry(0.095, 0.095, 0.012, 16), 0.072, 0, 0, 0, 0, Math.PI / 2),
+      placed(new THREE.CylinderGeometry(0.095, 0.095, 0.012, 16), 0.079, 0, 0, 0, 0, Math.PI / 2),
     );
   }
   wheel.add(new THREE.Mesh(mergeGeometriesSimple(steelParts), steelMat));
@@ -848,19 +878,19 @@ export function createKapcaiModel(quality: QualityConfig): KapcaiModel {
   const headlightMat = new THREE.MeshStandardMaterial({
     color: 0xffffff,
     emissive: 0xe6f2ff,
-    emissiveIntensity: 1.9,
+    emissiveIntensity: 2.2,
     roughness: 0.1,
   });
   const drlMat = new THREE.MeshStandardMaterial({
     color: 0xfff5db,
     emissive: 0xffe4b3,
-    emissiveIntensity: 1.2,
+    emissiveIntensity: 1.35,
     roughness: 0.14,
   });
   const brakeMat = new THREE.MeshStandardMaterial({
     color: 0x730c14,
     emissive: 0xff1e2d,
-    emissiveIntensity: 0.65,
+    emissiveIntensity: 0.82,
     roughness: 0.18,
   });
   const signalLMat = new THREE.MeshStandardMaterial({
@@ -882,9 +912,9 @@ export function createKapcaiModel(quality: QualityConfig): KapcaiModel {
   });
   const visorMat = new THREE.MeshStandardMaterial({
     color: 0x0b1220,
-    metalness: 0.9,
-    roughness: 0.08,
-    envMapIntensity: 1.65,
+    metalness: 0.92,
+    roughness: 0.06,
+    envMapIntensity: 1.75,
     side: THREE.DoubleSide,
   });
   const jacketTex = makeJacketTexture();
@@ -927,11 +957,31 @@ export function createKapcaiModel(quality: QualityConfig): KapcaiModel {
     metalness: 0.02,
   });
   const helmetMat = new THREE.MeshStandardMaterial({
-    color: 0xedf1f6,
-    metalness: 0.25,
-    roughness: 0.14,
-    envMapIntensity: 1.35,
+    color: 0xf4f6fa,
+    metalness: 0.22,
+    roughness: 0.12,
+    envMapIntensity: 1.5,
   });
+  const shadowTex = makeContactShadowTexture();
+  const shadowMat = new THREE.MeshBasicMaterial({
+    color: 0x05070a,
+    transparent: true,
+    opacity: shadowTex ? 0.82 : 0.42,
+    depthWrite: false,
+    polygonOffset: true,
+    polygonOffsetFactor: -2,
+    polygonOffsetUnits: -2,
+  });
+  if (shadowTex) shadowMat.map = shadowTex;
+
+  // Soft radial dark ground contact shadow quad resting flat on the road under the kapcai.
+  const shadowGeo = new THREE.PlaneGeometry(0.96, 2.12);
+  shadowGeo.rotateX(-Math.PI * 0.5);
+  const contactShadow = new THREE.Mesh(shadowGeo, shadowMat);
+  contactShadow.name = 'kapcai-contact-shadow';
+  contactShadow.position.set(0, 0.025, -0.02);
+  contactShadow.renderOrder = 1;
+  group.add(contactShadow);
   const plateTex = makePlateTexture();
   const plateMat = new THREE.MeshStandardMaterial({
     color: 0xffffff,
@@ -947,17 +997,22 @@ export function createKapcaiModel(quality: QualityConfig): KapcaiModel {
     exhaust: 'stock',
   };
 
+  // Procedural fallback bike subgroup (automatically hidden once the 1:1 Yamaha Y15ZR GLB loads).
+  const proceduralBike = new THREE.Group();
+  proceduralBike.name = 'kapcai-procedural-bike';
+  chassis.add(proceduralBike);
+
   // Rear wheel assembly.
   const rearWheel = buildWheelMesh(true, tireMat, rimMat, metalMat, segRadial, tubeSeg, castDetail);
   rearWheel.position.set(0, WHEEL_R, REAR_Z);
-  chassis.add(rearWheel);
+  proceduralBike.add(rearWheel);
 
   // Steering fork, front wheel, and cockpit assembly.
   const forkRake = new THREE.Group();
   forkRake.name = 'kapcai-fork-rake';
   forkRake.position.set(0, STEER_HEAD_Y, STEER_HEAD_Z);
   forkRake.rotation.x = -FORK_RAKE;
-  chassis.add(forkRake);
+  proceduralBike.add(forkRake);
 
   const forkSteer = new THREE.Group();
   forkSteer.name = 'kapcai-fork-steer';
@@ -1059,8 +1114,8 @@ export function createKapcaiModel(quality: QualityConfig): KapcaiModel {
   darkParts.push(placed(new THREE.BoxGeometry(0.032, 0.072, 0.62), 0.094, 0.315, -0.36, -0.09));
   // Contoured inner step-through floor spine plastic (low underbone dip).
   darkParts.push(placed(extrudeSide([[-0.08, 0.48], [0.34, 0.42], [0.46, 0.78], [0.28, 0.88], [0.12, 0.62], [-0.1, 0.58]], 0.23, 0.018, 1), 0, 0, 0));
-  // Under-seat storage frame tub.
-  darkParts.push(placed(extrudeSide([[-0.74, 0.64], [-0.06, 0.56], [-0.02, 0.72], [-0.66, 0.78]], 0.225, 0.016, 1), 0, 0, 0));
+  // Under-seat storage frame tub (widened ~12% for rear presence).
+  darkParts.push(placed(extrudeSide([[-0.74, 0.64], [-0.06, 0.56], [-0.02, 0.72], [-0.66, 0.78]], 0.252, 0.016, 1), 0, 0, 0));
   // Sculpted rear mudguard & plate holder flap sweeping neatly below tail light.
   const mudguardShape = new THREE.Shape();
   mudguardShape.moveTo(-0.62, 0.68);
@@ -1070,23 +1125,23 @@ export function createKapcaiModel(quality: QualityConfig): KapcaiModel {
   mudguardShape.lineTo(-0.865, 0.51);
   mudguardShape.lineTo(-0.58, 0.64);
   mudguardShape.closePath();
-  darkParts.push(extrudeSideShape(mudguardShape, 0.165, 0.01, 1));
+  darkParts.push(extrudeSideShape(mudguardShape, 0.185, 0.01, 1));
   // Front lower intake vent bezel & beak trim.
   darkParts.push(placed(extrudeSide([[0.50, 0.68], [0.71, 0.69], [0.68, 0.79], [0.51, 0.78]], 0.23, 0.01, 1), 0, 0, 0));
-  // Smooth curved rear grab rail wrapping cleanly around pillion tail.
+  // Smooth curved rear grab rail wrapping cleanly around widened pillion tail.
   const grabCurve = new THREE.CatmullRomCurve3([
-    new THREE.Vector3(-0.115, 0.8, -0.66),
-    new THREE.Vector3(-0.112, 0.86, -0.84),
+    new THREE.Vector3(-0.128, 0.8, -0.66),
+    new THREE.Vector3(-0.125, 0.86, -0.84),
     new THREE.Vector3(0, 0.875, -0.92),
-    new THREE.Vector3(0.112, 0.86, -0.84),
-    new THREE.Vector3(0.115, 0.8, -0.66),
+    new THREE.Vector3(0.125, 0.86, -0.84),
+    new THREE.Vector3(0.128, 0.8, -0.66),
   ]);
-  darkParts.push(new THREE.TubeGeometry(grabCurve, high ? 20 : 12, 0.014, 8, false));
+  darkParts.push(new THREE.TubeGeometry(grabCurve, high ? 20 : 12, 0.015, 8, false));
 
   // Rear tail light dark housing bezel merged into static dark chassis for fewer draw calls.
   darkParts.push(
     placed(
-      extrudeSide([[-0.036, -0.032], [0.022, -0.034], [0.024, 0.032], [-0.024, 0.034]], 0.192, 0.008, 1),
+      extrudeSide([[-0.036, -0.032], [0.022, -0.034], [0.024, 0.032], [-0.024, 0.034]], 0.214, 0.008, 1),
       0,
       0.805,
       -0.872,
@@ -1096,7 +1151,7 @@ export function createKapcaiModel(quality: QualityConfig): KapcaiModel {
   const chassisDarkMesh = new THREE.Mesh(mergeGeometriesSimple(darkParts), darkPlasticMat);
   chassisDarkMesh.castShadow = true;
   chassisDarkMesh.receiveShadow = true;
-  chassis.add(chassisDarkMesh);
+  proceduralBike.add(chassisDarkMesh);
 
   // Metal details: engine side covers, shock dampers, smooth curved exhaust header.
   const metalParts: THREE.BufferGeometry[] = [];
@@ -1113,29 +1168,29 @@ export function createKapcaiModel(quality: QualityConfig): KapcaiModel {
     new THREE.Vector3(-0.195, 0.292, -0.215),
   ]);
   metalParts.push(new THREE.TubeGeometry(headerCurve, 16, 0.0185, 8, false));
-  chassis.add(new THREE.Mesh(mergeGeometriesSimple(metalParts), metalMat));
+  proceduralBike.add(new THREE.Mesh(mergeGeometriesSimple(metalParts), metalMat));
 
   // Real helical twin rear coilover shock springs.
   const springParts: THREE.BufferGeometry[] = [
     placed(buildCoilSpringGeo(0.028, 0.19, 6, 0.0075, high ? 32 : 20), -0.125, 0.54, -0.505, 0.36),
     placed(buildCoilSpringGeo(0.028, 0.19, 6, 0.0075, high ? 32 : 20), 0.125, 0.54, -0.505, 0.36),
   ];
-  chassis.add(new THREE.Mesh(mergeGeometriesSimple(springParts), springMat));
+  proceduralBike.add(new THREE.Mesh(mergeGeometriesSimple(springParts), springMat));
 
-  // Sculpted stepped dual kapcai seat (matte pebbled leather profile).
+  // Sculpted stepped dual kapcai seat (widened ~12% with fuller pillion tail bolster).
   const seatShape = new THREE.Shape();
   seatShape.moveTo(-0.02, 0.72);
   seatShape.lineTo(-0.02, 0.785);
-  seatShape.quadraticCurveTo(-0.22, 0.795, -0.37, 0.805);
-  seatShape.quadraticCurveTo(-0.46, 0.845, -0.56, 0.855);
-  seatShape.lineTo(-0.78, 0.865);
-  seatShape.quadraticCurveTo(-0.84, 0.85, -0.84, 0.79);
+  seatShape.quadraticCurveTo(-0.22, 0.795, -0.37, 0.808);
+  seatShape.quadraticCurveTo(-0.46, 0.852, -0.56, 0.866);
+  seatShape.lineTo(-0.79, 0.876);
+  seatShape.quadraticCurveTo(-0.85, 0.86, -0.85, 0.795);
   seatShape.lineTo(-0.62, 0.73);
   seatShape.closePath();
-  const seatMesh = new THREE.Mesh(extrudeSideShape(seatShape, 0.245, 0.024, 2), seatMat);
+  const seatMesh = new THREE.Mesh(extrudeSideShape(seatShape, 0.275, 0.026, 2), seatMat);
   seatMesh.castShadow = true;
   seatMesh.receiveShadow = true;
-  chassis.add(seatMesh);
+  proceduralBike.add(seatMesh);
 
   // Glossy metallic sculpted kapcai fairings (bevelled ExtrudeGeometry panels).
   const paintParts: THREE.BufferGeometry[] = [];
@@ -1150,7 +1205,7 @@ export function createKapcaiModel(quality: QualityConfig): KapcaiModel {
     paintParts.push(placed(extrudeSideShape(legWingShape, 0.062, 0.014, 2), sx * 0.18, 0, 0, 0, sx * -0.14, 0));
   }
 
-  // Swept side boomerang tail cowls rising gracefully from step-through to pointed Y15ZR tail.
+  // Swept side boomerang tail cowls widened ~12% for substantial chase-view rear profile.
   const tailCowlShape = new THREE.Shape();
   tailCowlShape.moveTo(-0.08, 0.58);
   tailCowlShape.quadraticCurveTo(-0.32, 0.63, -0.58, 0.72);
@@ -1160,7 +1215,7 @@ export function createKapcaiModel(quality: QualityConfig): KapcaiModel {
   tailCowlShape.lineTo(-0.08, 0.67);
   tailCowlShape.closePath();
   for (const sx of [-1, 1]) {
-    paintParts.push(placed(extrudeSideShape(tailCowlShape, 0.056, 0.014, 2), sx * 0.132, 0, 0, 0, sx * 0.05, 0));
+    paintParts.push(placed(extrudeSideShape(tailCowlShape, 0.064, 0.015, 2), sx * 0.148, 0, 0, 0, sx * 0.05, 0));
   }
 
   // Contoured sharp Y15ZR front nose apron / beak fairing.
@@ -1172,8 +1227,8 @@ export function createKapcaiModel(quality: QualityConfig): KapcaiModel {
   noseShape.closePath();
   paintParts.push(extrudeSideShape(noseShape, 0.30, 0.022, 2));
 
-  // Rear tail tip bridge fairing cap cleanly framing the LED tail light.
-  paintParts.push(extrudeSide([[-0.89, 0.81], [-0.69, 0.79], [-0.69, 0.865], [-0.88, 0.87]], 0.21, 0.016, 2));
+  // Rear tail tip bridge fairing cap cleanly framing the widened LED tail light.
+  paintParts.push(extrudeSide([[-0.89, 0.81], [-0.69, 0.79], [-0.69, 0.865], [-0.88, 0.87]], 0.236, 0.016, 2));
 
   // Sporty lower bellypan cowl hugging engine sump.
   const bellyShape = new THREE.Shape();
@@ -1187,7 +1242,7 @@ export function createKapcaiModel(quality: QualityConfig): KapcaiModel {
   const bodyPaintMesh = new THREE.Mesh(mergeGeometriesSimple(paintParts), paintMat);
   bodyPaintMesh.castShadow = true;
   bodyPaintMesh.receiveShadow = true;
-  chassis.add(bodyPaintMesh);
+  proceduralBike.add(bodyPaintMesh);
 
   // Side livery decal panels mapped with procedural sticker canvas texture.
   const decalParts: THREE.BufferGeometry[] = [];
@@ -1206,7 +1261,7 @@ export function createKapcaiModel(quality: QualityConfig): KapcaiModel {
     decalParts.push(
       placed(
         new THREE.PlaneGeometry(0.42, 0.095),
-        sx * 0.165,
+        sx * 0.184,
         0.74,
         -0.46,
         0,
@@ -1215,35 +1270,35 @@ export function createKapcaiModel(quality: QualityConfig): KapcaiModel {
       ),
     );
   }
-  chassis.add(new THREE.Mesh(mergeGeometriesSimple(decalParts), liveryMat));
+  proceduralBike.add(new THREE.Mesh(mergeGeometriesSimple(decalParts), liveryMat));
 
   // Clean Malaysian license plates ("WKL 1337") merged into one draw call.
   const plateParts: THREE.BufferGeometry[] = [
     placed(new THREE.PlaneGeometry(0.23, 0.088), 0, 0.465, -0.95, 0.34, Math.PI, 0),
     placed(new THREE.PlaneGeometry(0.18, 0.065), 0, 0.72, 0.785, -0.18, 0, 0),
   ];
-  chassis.add(new THREE.Mesh(mergeGeometriesSimple(plateParts), plateMat));
+  proceduralBike.add(new THREE.Mesh(mergeGeometriesSimple(plateParts), plateMat));
 
   // Clear-lens twin headlight eyes + warm DRL accent brow + sleek wraparound LED tail light.
   const headParts: THREE.BufferGeometry[] = [
     placed(new THREE.BoxGeometry(0.095, 0.058, 0.04), 0.072, 0.835, 0.745, -0.18, -0.18),
     placed(new THREE.BoxGeometry(0.095, 0.058, 0.04), -0.072, 0.835, 0.745, -0.18, 0.18),
   ];
-  chassis.add(new THREE.Mesh(mergeGeometriesSimple(headParts), headlightMat));
+  proceduralBike.add(new THREE.Mesh(mergeGeometriesSimple(headParts), headlightMat));
 
   const drlParts: THREE.BufferGeometry[] = [
     placed(new THREE.BoxGeometry(0.105, 0.016, 0.032), 0.074, 0.876, 0.735, -0.22, -0.2),
     placed(new THREE.BoxGeometry(0.105, 0.016, 0.032), -0.074, 0.876, 0.735, -0.22, 0.2),
   ];
-  chassis.add(new THREE.Mesh(mergeGeometriesSimple(drlParts), drlMat));
+  proceduralBike.add(new THREE.Mesh(mergeGeometriesSimple(drlParts), drlMat));
 
   const brakeLight = new THREE.Mesh(
-    extrudeSide([[-0.024, -0.022], [0.022, -0.024], [0.024, 0.021], [-0.018, 0.022]], 0.168, 0.006, 1),
+    extrudeSide([[-0.024, -0.022], [0.022, -0.024], [0.024, 0.021], [-0.018, 0.022]], 0.188, 0.006, 1),
     brakeMat,
   );
   brakeLight.position.set(0, 0.805, -0.888);
   brakeLight.rotation.x = 0.22;
-  chassis.add(brakeLight);
+  proceduralBike.add(brakeLight);
 
   const sigLParts: THREE.BufferGeometry[] = [
     placed(new THREE.BoxGeometry(0.046, 0.032, 0.042), 0.215, 0.785, 0.61, 0, -0.2),
@@ -1253,8 +1308,8 @@ export function createKapcaiModel(quality: QualityConfig): KapcaiModel {
     placed(new THREE.BoxGeometry(0.046, 0.032, 0.042), -0.215, 0.785, 0.61, 0, 0.2),
     placed(new THREE.BoxGeometry(0.052, 0.03, 0.034), -0.125, 0.62, -0.89),
   ];
-  chassis.add(new THREE.Mesh(mergeGeometriesSimple(sigLParts), signalLMat));
-  chassis.add(new THREE.Mesh(mergeGeometriesSimple(sigRParts), signalRMat));
+  proceduralBike.add(new THREE.Mesh(mergeGeometriesSimple(sigLParts), signalLMat));
+  proceduralBike.add(new THREE.Mesh(mergeGeometriesSimple(sigRParts), signalRMat));
 
   // Three distinct exhaust variants aligned flush with header end (-0.195, 0.292, -0.215).
   const stockTilt = 0.18;
@@ -1284,7 +1339,7 @@ export function createKapcaiModel(quality: QualityConfig): KapcaiModel {
       chromeMat,
     ),
   );
-  chassis.add(exhaustStock);
+  proceduralBike.add(exhaustStock);
 
   const openTilt = 0.28;
   const exhaustOpen = new THREE.Group();
@@ -1319,7 +1374,7 @@ export function createKapcaiModel(quality: QualityConfig): KapcaiModel {
       tireMat,
     ),
   );
-  chassis.add(exhaustOpen);
+  proceduralBike.add(exhaustOpen);
 
   const racingTilt = 0.42;
   const exhaustRacing = new THREE.Group();
@@ -1354,7 +1409,55 @@ export function createKapcaiModel(quality: QualityConfig): KapcaiModel {
       tireMat,
     ),
   );
-  chassis.add(exhaustRacing);
+  proceduralBike.add(exhaustRacing);
+
+  // Real 1:1 Yamaha Y15ZR ("Ysuku") GLB chassis subgroup with live Bengkel paint and rim tinting.
+  const y15zrGroup = new THREE.Group();
+  y15zrGroup.name = 'kapcai-y15zr-glb';
+  y15zrGroup.visible = false;
+  chassis.add(y15zrGroup);
+
+  let y15zrHandle: VehicleMaterialHandle | null = null;
+  let disposed = false;
+
+  void loadVehicleAsset('y15zr', !high).then((asset) => {
+    if (!asset || disposed) return;
+    y15zrHandle = createVehiclePbrMaterial(asset.map, {
+      mode: 'uniform',
+      halfWidth: 0.42,
+      wheelMaskMaxY: 0.56,
+      roughness: 0.22,
+      metalness: 0.36,
+      rimTintEnabled: true,
+    });
+    y15zrHandle.paintUniform.value.setHex(currentStyle.paint);
+    y15zrHandle.rimUniform.value.setHex(currentStyle.rim);
+
+    const mesh = new THREE.Mesh(asset.geometry, y15zrHandle.material);
+    mesh.name = 'y15zr-body-glb';
+    mesh.userData.sharedAsset = true;
+    mesh.castShadow = quality.shadows;
+    mesh.receiveShadow = quality.shadows;
+    y15zrGroup.add(mesh);
+
+    // Crisp rear WKL 1337 plate (proud of rear mudguard) + reactive LED brake light & headlamp cowl lens.
+    const glbPlate = new THREE.Mesh(
+      placed(new THREE.PlaneGeometry(0.21, 0.078), 0, 0.445, -0.892, 0.34, Math.PI, 0),
+      plateMat,
+    );
+    const glbTail = new THREE.Mesh(
+      placed(new THREE.BoxGeometry(0.13, 0.04, 0.03), 0, 0.815, -0.79, 0.24, 0, 0),
+      brakeMat,
+    );
+    const glbHead = new THREE.Mesh(
+      placed(new THREE.BoxGeometry(0.125, 0.046, 0.032), 0, 0.985, 0.455, -0.14, 0, 0),
+      headlightMat,
+    );
+    y15zrGroup.add(glbPlate, glbTail, glbHead);
+
+    proceduralBike.visible = false;
+    y15zrGroup.visible = true;
+  });
 
   // Articulated sculpted Malaysian rider using two-bone IK limbs.
   const rider = new THREE.Group();
@@ -1364,9 +1467,9 @@ export function createKapcaiModel(quality: QualityConfig): KapcaiModel {
   const limbSeg = high ? 12 : 8;
   const thighGeo = buildTaperedLimbGeo(0.078, 0.07, 0.056, limbSeg);
   const shinGeo = buildTaperedLimbGeo(0.056, 0.058, 0.04, limbSeg);
-  const upperArmGeo = buildTaperedLimbGeo(0.058, 0.054, 0.044, limbSeg);
-  const foreArmGeo = buildTaperedLimbGeo(0.045, 0.042, 0.032, limbSeg);
-  const jointGeo = new THREE.SphereGeometry(0.05, 10, 8);
+  // Wide upperArm top (0.064) tucks cleanly inside the sculpted deltoid cap; foreArm top aligns seamlessly at elbow.
+  const upperArmGeo = buildTaperedLimbGeo(0.064, 0.056, 0.048, limbSeg);
+  const foreArmGeo = buildTaperedLimbGeo(0.048, 0.043, 0.033, limbSeg);
   const kneePadGeo = new THREE.SphereGeometry(0.052, 10, 8);
   kneePadGeo.scale(0.95, 1.12, 1.05);
   const handGeo = new THREE.SphereGeometry(0.04, 10, 8);
@@ -1388,14 +1491,12 @@ export function createKapcaiModel(quality: QualityConfig): KapcaiModel {
     return inst;
   };
 
-  // Batch symmetrical rider limbs, pads, gloves, and shoes into InstancedMeshes to save draw calls.
+  // Batch symmetrical rider limbs, pads, gloves, and shoes into InstancedMeshes with zero exposed ball joints.
   const thighInst = makeRiderInst(thighGeo, pantsMat, 2, true);
   const shinInst = makeRiderInst(shinGeo, pantsMat, 2, true);
   const upperArmInst = makeRiderInst(upperArmGeo, jacketSolidMat, 2, true);
   const foreArmInst = makeRiderInst(foreArmGeo, jacketSolidMat, 2, true);
-  // Skip small shoe and joint-cap shadow casters on low mobile tier for draw-call headroom.
   const kneeInst = makeRiderInst(kneePadGeo, kneePanelMat, 2, castDetail);
-  const jointInst = makeRiderInst(jointGeo, jacketSolidMat, 4, castDetail);
   const handInst = makeRiderInst(handGeo, gloveMat, 2, castDetail);
   const shoeUpperInst = makeRiderInst(sneakerGeo, shoeMat, 2, castDetail);
   const soleInst = makeRiderInst(soleGeo, soleMat, 2, false);
@@ -1405,7 +1506,6 @@ export function createKapcaiModel(quality: QualityConfig): KapcaiModel {
     upperArmInst,
     foreArmInst,
     kneeInst,
-    jointInst,
     handInst,
     shoeUpperInst,
     soleInst,
@@ -1426,12 +1526,27 @@ export function createKapcaiModel(quality: QualityConfig): KapcaiModel {
   pelvisMesh.castShadow = true;
   torso.add(pelvisMesh);
 
-  // Raised stand-up riding jacket collar wrapping into the neck tube.
-  const collarRing = new THREE.Mesh(
+  // Raised stand-up collar + compact dark cordura Malaysian commuter sling bag merged into 1 draw call.
+  const slingShape = new THREE.Shape();
+  slingShape.moveTo(-0.025, 0.13);
+  slingShape.lineTo(-0.088, 0.16);
+  slingShape.quadraticCurveTo(-0.104, 0.27, -0.086, 0.37);
+  slingShape.quadraticCurveTo(-0.06, 0.405, -0.015, 0.39);
+  slingShape.lineTo(0.0, 0.15);
+  slingShape.closePath();
+  const torsoCorduraParts: THREE.BufferGeometry[] = [
     placed(new THREE.CylinderGeometry(0.088, 0.106, 0.052, 16), 0, 0.486, -0.005),
-    gloveMat,
-  );
-  torso.add(collarRing);
+    // Compact teardrop commuter sling pack sitting snugly on upper/mid back.
+    placed(extrudeSideShape(slingShape, 0.21, 0.016, 2), -0.015, 0.01, -0.095, 0, 0, -0.22),
+    // Subtle outer zippered organizer pocket on the sling bag.
+    placed(new THREE.BoxGeometry(0.15, 0.12, 0.024), -0.02, 0.22, -0.188, 0.06, 0, -0.22),
+    // Diagonal commuter sling shoulder strap hugging right shoulder to left waist.
+    placed(new THREE.BoxGeometry(0.044, 0.34, 0.024), 0.035, 0.30, 0.108, -0.08, 0, 0.56),
+    placed(new THREE.BoxGeometry(0.046, 0.07, 0.19), -0.115, 0.455, 0.0, 0.08, 0, -0.12),
+  ];
+  const collarAndPack = new THREE.Mesh(mergeGeometriesSimple(torsoCorduraParts), gloveMat);
+  collarAndPack.castShadow = castDetail;
+  torso.add(collarAndPack);
   rider.add(torso);
 
   // Sleek glossy full-face racing helmet catching scene.environment sky reflections.
@@ -1458,14 +1573,19 @@ export function createKapcaiModel(quality: QualityConfig): KapcaiModel {
   ];
   headGroup.add(new THREE.Mesh(mergeGeometriesSimple(helmetTrimParts), gloveMat));
 
-  // Bevelled aerodynamic rear spoiler hugging the helmet shell curve smoothly.
+  // Dual-tone dark graphite aerodynamic rear vent fin hugging the pearl-white helmet shell.
   const spoilerShape = new THREE.Shape();
-  spoilerShape.moveTo(-0.175, 0.062);
-  spoilerShape.lineTo(-0.075, 0.056);
-  spoilerShape.lineTo(-0.088, 0.082);
-  spoilerShape.quadraticCurveTo(-0.145, 0.092, -0.188, 0.078);
+  spoilerShape.moveTo(-0.178, 0.056);
+  spoilerShape.lineTo(-0.068, 0.052);
+  spoilerShape.lineTo(-0.084, 0.084);
+  spoilerShape.quadraticCurveTo(-0.146, 0.098, -0.194, 0.082);
   spoilerShape.closePath();
-  const spoiler = new THREE.Mesh(extrudeSideShape(spoilerShape, 0.165, 0.006, 1), paintMat);
+  const finParts: THREE.BufferGeometry[] = [
+    extrudeSideShape(spoilerShape, 0.168, 0.006, 1),
+    placed(new THREE.BoxGeometry(0.016, 0.026, 0.088), 0.058, 0.082, -0.128, -0.14, 0.08, 0),
+    placed(new THREE.BoxGeometry(0.016, 0.026, 0.088), -0.058, 0.082, -0.128, -0.14, -0.08, 0),
+  ];
+  const spoiler = new THREE.Mesh(mergeGeometriesSimple(finParts), carbonMat);
   spoiler.castShadow = castDetail;
   headGroup.add(spoiler);
   rider.add(headGroup);
@@ -1548,6 +1668,10 @@ export function createKapcaiModel(quality: QualityConfig): KapcaiModel {
     paintMat.color.setHex(style.paint);
     fenderMat.color.setHex(style.paint);
     rimMat.color.setHex(style.rim);
+    if (y15zrHandle) {
+      y15zrHandle.paintUniform.value.setHex(style.paint);
+      y15zrHandle.rimUniform.value.setHex(style.rim);
+    }
     setExhaustVariant(style.exhaust);
 
     if (activeLiveryTex) {
@@ -1598,18 +1722,18 @@ export function createKapcaiModel(quality: QualityConfig): KapcaiModel {
     frontWheel.rotation.x = pose.wheelSpin;
     rearWheel.rotation.x = pose.wheelSpin;
 
-    brakeMat.emissiveIntensity = pose.brake > 0.05 ? 3.2 : 0.65;
-    headlightMat.emissiveIntensity = 1.8 + clamp(pose.throttle, 0, 1) * 0.55;
+    brakeMat.emissiveIntensity = pose.brake > 0.05 ? 1.85 + pose.brake * 1.25 : 0.82;
+    headlightMat.emissiveIntensity = 2.2 + clamp(pose.throttle, 0, 1) * 0.4;
     signalLMat.emissiveIntensity = pose.indicator === -1 && pose.blink ? 3.2 : 0.0;
     signalRMat.emissiveIntensity = pose.indicator === 1 && pose.blink ? 3.2 : 0.0;
 
-    // Blend rider posture across upright, wheelie weight shift, and horizontal Superman plank.
+    // Blend rider posture across natural 0.28 rad (~16 deg) upright street lean, wheelie, and Superman tuck.
     const bodyShiftX = -lean * 0.11 * (1 - superman * 0.6);
 
-    const upPelvisY = 0.86;
-    const upPelvisZ = -0.24;
-    const upShoulderY = 1.32;
-    const upShoulderZ = -0.09;
+    const upPelvisY = 0.855;
+    const upPelvisZ = -0.235;
+    const upShoulderY = 1.315;
+    const upShoulderZ = -0.102;
 
     const whPelvisY = 0.845;
     const whPelvisZ = -0.32;
@@ -1658,9 +1782,9 @@ export function createKapcaiModel(quality: QualityConfig): KapcaiModel {
       -lean * 0.14,
     );
 
-    // Exact shoulder and hip sockets tucked smoothly into jacket torso.
-    shoulderL.copy(shoulderMid).addScaledVector(torsoRight, 0.162);
-    shoulderR.copy(shoulderMid).addScaledVector(torsoRight, -0.162);
+    // Exact shoulder sockets tucked cleanly inside the sculpted deltoid shoulder cap of the torso.
+    shoulderL.copy(shoulderMid).addScaledVector(torsoRight, 0.148).addScaledVector(torsoUp, -0.025);
+    shoulderR.copy(shoulderMid).addScaledVector(torsoRight, -0.148).addScaledVector(torsoUp, -0.025);
     hipL.copy(pelvis).addScaledVector(torsoRight, 0.102);
     hipR.copy(pelvis).addScaledVector(torsoRight, -0.102);
 
@@ -1735,23 +1859,6 @@ export function createKapcaiModel(quality: QualityConfig): KapcaiModel {
     placeLimbInst(foreArmInst, 1, elbowJointR, gripR);
 
     _limbDummy.rotation.set(0, 0, 0);
-    _limbDummy.scale.set(1, 1, 1);
-    _limbDummy.position.copy(elbowJointL);
-    _limbDummy.updateMatrix();
-    jointInst.setMatrixAt(0, _limbDummy.matrix);
-    _limbDummy.position.copy(elbowJointR);
-    _limbDummy.updateMatrix();
-    jointInst.setMatrixAt(1, _limbDummy.matrix);
-
-    const shScale = 0.058 / 0.05;
-    _limbDummy.scale.set(1.02 * shScale, 0.82 * shScale, 0.96 * shScale);
-    _limbDummy.position.copy(shoulderL);
-    _limbDummy.updateMatrix();
-    jointInst.setMatrixAt(2, _limbDummy.matrix);
-    _limbDummy.position.copy(shoulderR);
-    _limbDummy.updateMatrix();
-    jointInst.setMatrixAt(3, _limbDummy.matrix);
-
     _limbDummy.scale.set(1, 1, 1);
     _limbDummy.position.copy(gripL);
     _limbDummy.updateMatrix();
@@ -1839,11 +1946,12 @@ export function createKapcaiModel(quality: QualityConfig): KapcaiModel {
   }
 
   function dispose(): void {
+    disposed = true;
     const geos = new Set<THREE.BufferGeometry>();
     const mats = new Set<THREE.Material>();
     group.traverse((obj) => {
       if (obj instanceof THREE.Mesh || obj instanceof THREE.InstancedMesh) {
-        if (obj.geometry) geos.add(obj.geometry);
+        if (obj.geometry && !obj.userData.sharedAsset) geos.add(obj.geometry);
         if (Array.isArray(obj.material)) {
           for (const m of obj.material) mats.add(m);
         } else if (obj.material) {
@@ -1860,6 +1968,7 @@ export function createKapcaiModel(quality: QualityConfig): KapcaiModel {
     jacketTex?.dispose();
     denimTex?.dispose();
     leatherTex?.dispose();
+    shadowTex?.dispose();
   }
 
   setStyle(currentStyle);

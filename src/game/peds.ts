@@ -1,8 +1,16 @@
 import type * as THREE from 'three';
 import { createPedRenderer, type PedActor, type PedRenderer } from '../actors/peds.ts';
 import type { EventBus } from '../core/events.ts';
-import { clamp, wrapAngle } from '../core/shared.ts';
-import type { BikeState, PushHit, QualityConfig, RoadEdge, Vec3, WorldApi } from '../core/types.ts';
+import { clamp, damp, wrapAngle } from '../core/shared.ts';
+import type {
+  BikeState,
+  PushHit,
+  QualityConfig,
+  RoadEdge,
+  Vec3,
+  WorldApi,
+  ZebraCrossing,
+} from '../core/types.ts';
 
 export interface PedHost {
   world: WorldApi;
@@ -24,6 +32,8 @@ interface PedEdgeInfo {
   segLens: number[];
   cumLens: number[];
   totalLen: number;
+  minS: number;
+  maxS: number;
 }
 
 interface PedMeta {
@@ -33,9 +43,12 @@ interface PedMeta {
   side: 1 | -1;
   dir: 1 | -1;
   walkSpeed: number;
-  crossing: boolean;
+  crossingSpec: ZebraCrossing | null;
+  crossPhase: 'wait' | 'stride';
   crossT: number;
   crossDir: 1 | -1;
+  crossLaneOff: number;
+  waitCooldown: number;
   scoldCooldown: number;
   dodgeVx: number;
   dodgeVz: number;
@@ -45,8 +58,20 @@ interface PedMeta {
   freeHold: boolean;
 }
 
-const SHIRT_PALETTE = [0xe86b4a, 0x2b7cb3, 0x2e9c7f, 0xe8b83d, 0xf2f0eb, 0x7d5a9e, 0xd94b68, 0x455a64];
-const PANTS_PALETTE = [0x262d38, 0x3b4859, 0x4a403a, 0x1e222a, 0x5c646d];
+// Natural Malaysian streetwear and batik shirt palette (maroon, emerald, navy, cream, terracotta, sage, slate, mustard).
+const SHIRT_PALETTE = [
+  0x7a2c38,
+  0x236854,
+  0x253b5e,
+  0xe4dccb,
+  0xa8563f,
+  0x46627d,
+  0x9a5c6c,
+  0xb28b3c,
+  0x363c46,
+  0x536e5c,
+];
+const PANTS_PALETTE = [0x242b36, 0x354254, 0x473d37, 0x1e222a, 0x555d66];
 const SKIN_PALETTE = [0xd9a882, 0xc7926b, 0xa87653, 0xe3be9e];
 
 const SCOLD_LINES = [
@@ -58,11 +83,12 @@ const SCOLD_LINES = [
   { lineId: 'scold_nasilemak', speaker: 'Uncle', text: 'Aiyo, nasib tak terbalik nasi lemak!', en: 'Oh man, lucky my nasi lemak stayed upright!' },
 ];
 
-const SIDEWALK_Y = 0.18;
+const CROSS_ROAD_Y = 0.02;
+const CROSS_KERB_SETBACK = 0.40;
 const SPAWN_RADIUS = 135;
 const SCOLD_COOLDOWN_S = 4.5;
 
-function buildPedEdgeInfo(edge: RoadEdge): PedEdgeInfo {
+function buildPedEdgeInfo(edge: RoadEdge, junctionNodes: Set<number>): PedEdgeInfo {
   const segLens: number[] = [];
   const cumLens: number[] = [0];
   let total = 0;
@@ -72,7 +98,13 @@ function buildPedEdgeInfo(edge: RoadEdge): PedEdgeInfo {
     total += len;
     cumLens.push(total);
   }
-  return { edge, segLens, cumLens, totalLen: total };
+  // Keep sidewalk strollers behind cross-street intersection asphalt at junction endpoints.
+  const juncSetback = Math.max(edge.width * 0.5 + 2.4, 8.5);
+  const rawMin = junctionNodes.has(edge.a) ? Math.max(edge.sa ?? 0, juncSetback) : 1.5;
+  const rawMax = junctionNodes.has(edge.b) ? total - Math.max(edge.sb ?? 0, juncSetback) : total - 1.5;
+  const minS = clamp(rawMin, 1.5, Math.max(1.5, total * 0.45));
+  const maxS = clamp(rawMax, minS, Math.max(minS, total - 1.5));
+  return { edge, segLens, cumLens, totalLen: total, minS, maxS };
 }
 
 function sampleEdgeAt(
@@ -102,15 +134,81 @@ function sampleEdgeAt(
   };
 }
 
-// Instanced sidewalk and crosswalk pedestrians who dodge/tumble comically and scold warmly.
+// Evaluates world (x, z) along a signalized zebra crossing with sidewalk waiting setback and lane offset.
+function sampleCrossingAt(
+  c: ZebraCrossing,
+  t: number,
+  laneOff: number,
+): { x: number; z: number; spanLen: number; ax: number; az: number } {
+  const dx = c.x1 - c.x0;
+  const dz = c.z1 - c.z0;
+  const rawLen = Math.hypot(dx, dz) || 1;
+  const ax = dx / rawLen;
+  const az = dz / rawLen;
+  // Extend both endpoints slightly further onto raised sidewalks so waiting peds stand cleanly off the kerb.
+  const sx0 = c.x0 - ax * CROSS_KERB_SETBACK;
+  const sz0 = c.z0 - az * CROSS_KERB_SETBACK;
+  const sx1 = c.x1 + ax * CROSS_KERB_SETBACK;
+  const sz1 = c.z1 + az * CROSS_KERB_SETBACK;
+  const spanLen = rawLen + CROSS_KERB_SETBACK * 2;
+  // Tangent along the road corridor offsets pedestrians smoothly across the 2.6 m zebra stripe width.
+  const rx = Math.sin(c.roadHeading);
+  const rz = Math.cos(c.roadHeading);
+  const ct = clamp(t, 0, 1);
+  return {
+    x: sx0 + (sx1 - sx0) * ct + rx * laneOff,
+    z: sz0 + (sz1 - sz0) * ct + rz * laneOff,
+    spanLen,
+    ax,
+    az,
+  };
+}
+
+// Projects a world (x, z) position back onto a zebra crossing axis so post-dodge recovery never teleports.
+function projectOntoCrossing(
+  c: ZebraCrossing,
+  x: number,
+  z: number,
+): { t: number; laneOff: number } {
+  const dx = c.x1 - c.x0;
+  const dz = c.z1 - c.z0;
+  const rawLen = Math.hypot(dx, dz) || 1;
+  const ax = dx / rawLen;
+  const az = dz / rawLen;
+  const sx0 = c.x0 - ax * CROSS_KERB_SETBACK;
+  const sz0 = c.z0 - az * CROSS_KERB_SETBACK;
+  const spanLen = rawLen + CROSS_KERB_SETBACK * 2;
+  const rx = Math.sin(c.roadHeading);
+  const rz = Math.cos(c.roadHeading);
+  const ox = x - sx0;
+  const oz = z - sz0;
+  return {
+    t: clamp((ox * ax + oz * az) / Math.max(1e-4, spanLen), 0, 1),
+    laneOff: clamp(ox * rx + oz * rz, -3.5, 3.5),
+  };
+}
+
+// Instanced sidewalk and signalized-crosswalk pedestrians who dodge/tumble comically and scold warmly.
 export function createPeds(g: PedHost): PedSystem {
   const peds: PedActor[] = [];
   const metas = new WeakMap<PedActor, PedMeta>();
   const edgeMap = new Map<number, PedEdgeInfo>();
   const validInfos: PedEdgeInfo[] = [];
+  const nodeDegree = new Map<number, number>();
   for (const e of g.world.city.edges) {
-    if (e.pts.length < 2) continue;
-    const info = buildPedEdgeInfo(e);
+    if (e.pts.length < 2 || e.elevated) continue;
+    nodeDegree.set(e.a, (nodeDegree.get(e.a) ?? 0) + 1);
+    nodeDegree.set(e.b, (nodeDegree.get(e.b) ?? 0) + 1);
+  }
+  const junctionNodes = new Set<number>();
+  for (const n of g.world.city.nodes) {
+    if (n.junction || n.signal || (nodeDegree.get(n.id) ?? 0) > 2) {
+      junctionNodes.add(n.id);
+    }
+  }
+  for (const e of g.world.city.edges) {
+    if (e.pts.length < 2 || e.elevated) continue;
+    const info = buildPedEdgeInfo(e, junctionNodes);
     if (info.totalLen < 12) continue;
     edgeMap.set(e.id, info);
     validInfos.push(info);
@@ -120,6 +218,7 @@ export function createPeds(g: PedHost): PedSystem {
 
   let nextId = 1;
   let rngState = 4242;
+  let elapsedClock = 0;
   let prevPx = g.playerPos.x;
   let prevPz = g.playerPos.z;
 
@@ -138,9 +237,12 @@ export function createPeds(g: PedHost): PedSystem {
         side: 1,
         dir: 1,
         walkSpeed: 1.25,
-        crossing: false,
+        crossingSpec: null,
+        crossPhase: 'wait',
         crossT: 0,
         crossDir: 1,
+        crossLaneOff: 0,
+        waitCooldown: 0,
         scoldCooldown: 0,
         dodgeVx: 0,
         dodgeVz: 0,
@@ -177,40 +279,119 @@ export function createPeds(g: PedHost): PedSystem {
     });
     const pool = nearInfos.length > 0 ? nearInfos : validInfos;
 
+    // Query signalized zebra crossings near the player; stay purely sidewalk-only when none exist.
+    const activeCrossings = g.world.crossingsNear
+      ? g.world.crossingsNear(px, pz, SPAWN_RADIUS)
+      : [];
+    const targetCrossers =
+      activeCrossings.length > 0
+        ? Math.min(activeCrossings.length * 2, Math.max(1, Math.round(cap * 0.25)))
+        : 0;
+    let existingCrossers = 0;
+    for (const p of peds) {
+      if (metas.get(p)?.crossingSpec) existingCrossers++;
+    }
+
     while (peds.length < cap) {
+      const wantCrosser = activeCrossings.length > 0 && existingCrossers < targetCrossers;
+
+      if (wantCrosser) {
+        const crossing = activeCrossings[existingCrossers % activeCrossings.length];
+        existingCrossers++;
+        const startAtEnd = rand() > 0.5;
+        const crossT = startAtEnd ? 1 : 0;
+        const crossDir: 1 | -1 = startAtEnd ? -1 : 1;
+        const crossLaneOff = (rand() * 2 - 1) * 0.85;
+        const pt = sampleCrossingAt(crossing, crossT, crossLaneOff);
+        let x = pt.x;
+        let z = pt.z;
+        const y = g.world.groundY(x, z, 0);
+        if (g.world.pushOut(x, z, y, 0.35, pushHit)) {
+          x += pushHit.nx * pushHit.depth;
+          z += pushHit.nz * pushHit.depth;
+        }
+        const finalY = g.world.groundY(x, z, 0);
+        const heading = wrapAngle(Math.atan2(pt.ax * crossDir, pt.az * crossDir));
+
+        const ped: PedActor = {
+          id: nextId++,
+          x,
+          y: finalY,
+          z,
+          heading,
+          walkPhase: rand() * Math.PI * 2,
+          state: 'walk',
+          stateTimer: 0,
+          shirtColor: SHIRT_PALETTE[Math.floor(rand() * SHIRT_PALETTE.length)],
+          pantsColor: PANTS_PALETTE[Math.floor(rand() * PANTS_PALETTE.length)],
+          skinColor: SKIN_PALETTE[Math.floor(rand() * SKIN_PALETTE.length)],
+        };
+        metas.set(ped, {
+          edgeId: -1,
+          s: 0,
+          lateral: 0,
+          side: 1,
+          dir: 1,
+          walkSpeed: 1.18 + rand() * 0.45,
+          crossingSpec: crossing,
+          crossPhase: 'wait',
+          crossT,
+          crossDir,
+          crossLaneOff,
+          waitCooldown: rand() * 0.6,
+          scoldCooldown: 0,
+          dodgeVx: 0,
+          dodgeVz: 0,
+          baseState: 'walk',
+          lastX: x,
+          lastZ: z,
+          freeHold: false,
+        });
+        peds.push(ped);
+        continue;
+      }
+
+      // Sidewalk stroller anchored strictly outside the road asphalt corridor and junction boxes.
       const info = pool[Math.floor(rand() * pool.length)];
       const edge = info.edge;
-      const s = 2 + rand() * Math.max(1, info.totalLen - 4);
-      const sample = sampleEdgeAt(info, s);
-      // Left normal matches world.ts (+x east, +z south).
-      const lx = sample.tz;
-      const lz = -sample.tx;
-
-      const side: 1 | -1 = rand() > 0.5 ? 1 : -1;
+      const spanS = Math.max(0.5, info.maxS - info.minS);
+      let s = info.minS + rand() * spanS;
+      let side: 1 | -1 = rand() > 0.5 ? 1 : -1;
       const dir: 1 | -1 = rand() > 0.5 ? 1 : -1;
-      const isCross = rand() < 0.16;
-      const crossT = isCross ? rand() : 0;
-      const lateral = isCross
-        ? (crossT * 2 - 1) * (edge.width * 0.5 + 1.5)
-        : side * (edge.width * 0.5 + 1.5 + rand() * 1.4);
+      const offsetMag = edge.width * 0.5 + 1.25 + rand() * 1.25;
+      let lateral = side * offsetMag;
+      let x = 0;
+      let z = 0;
+      let sample = sampleEdgeAt(info, s);
 
-      let x = sample.x + lx * lateral;
-      let z = sample.z + lz * lateral;
-      if (g.world.pushOut(x, z, SIDEWALK_Y, 0.35, pushHit)) {
-        x += pushHit.nx * pushHit.depth;
-        z += pushHit.nz * pushHit.depth;
+      for (let attempt = 0; attempt < 4; attempt++) {
+        sample = sampleEdgeAt(info, s);
+        const lx = sample.tz;
+        const lz = -sample.tx;
+        lateral = side * offsetMag;
+        x = sample.x + lx * lateral;
+        z = sample.z + lz * lateral;
+        const yTry = g.world.groundY(x, z, 0);
+        if (g.world.pushOut(x, z, yTry, 0.35, pushHit)) {
+          x += pushHit.nx * pushHit.depth;
+          z += pushHit.nz * pushHit.depth;
+        }
+        if (g.world.surface(x, z, 0) !== 'road') break;
+        // Retry opposite sidewalk or midpoint of the block if a corner or tight wall overlaps asphalt.
+        side = side === 1 ? -1 : 1;
+        if (attempt >= 1) s = info.minS + spanS * (0.3 + rand() * 0.4);
       }
-      const onRoad = Math.abs(lateral) < edge.width * 0.5;
-      const heading = isCross ? Math.atan2(lx, lz) : Math.atan2(sample.tx * dir, sample.tz * dir);
+      const y = g.world.groundY(x, z, 0);
+      const heading = Math.atan2(sample.tx * dir, sample.tz * dir);
 
       const ped: PedActor = {
         id: nextId++,
         x,
-        y: onRoad ? 0 : SIDEWALK_Y,
+        y,
         z,
         heading,
         walkPhase: rand() * Math.PI * 2,
-        state: isCross ? 'cross' : 'walk',
+        state: 'walk',
         stateTimer: 0,
         shirtColor: SHIRT_PALETTE[Math.floor(rand() * SHIRT_PALETTE.length)],
         pantsColor: PANTS_PALETTE[Math.floor(rand() * PANTS_PALETTE.length)],
@@ -223,13 +404,16 @@ export function createPeds(g: PedHost): PedSystem {
         side,
         dir,
         walkSpeed: 1.05 + rand() * 0.55,
-        crossing: isCross,
-        crossT,
-        crossDir: rand() > 0.5 ? 1 : -1,
+        crossingSpec: null,
+        crossPhase: 'wait',
+        crossT: 0,
+        crossDir: 1,
+        crossLaneOff: 0,
+        waitCooldown: 0,
         scoldCooldown: 0,
         dodgeVx: 0,
         dodgeVz: 0,
-        baseState: isCross ? 'cross' : 'walk',
+        baseState: 'walk',
         lastX: x,
         lastZ: z,
         freeHold: false,
@@ -238,8 +422,11 @@ export function createPeds(g: PedHost): PedSystem {
     }
   }
 
-  function update(rawDt: number, _time?: number): void {
+  function update(rawDt: number, time?: number): void {
     const dt = clamp(rawDt, 0, 1 / 20);
+    elapsedClock += dt;
+    const simTime = time !== undefined ? time : elapsedClock;
+
     if (peds.length < g.quality.pedCap) spawnNearPlayer();
 
     const px = g.playerPos.x;
@@ -255,9 +442,12 @@ export function createPeds(g: PedHost): PedSystem {
       const p = peds[i];
       const m = getMeta(p);
       if (m.scoldCooldown > 0) m.scoldCooldown = Math.max(0, m.scoldCooldown - dt);
+      if (m.waitCooldown > 0) m.waitCooldown = Math.max(0, m.waitCooldown - dt);
 
       // Detect external repositions so tests or scripts can move individual pedestrians cleanly.
       if (Math.hypot(p.x - m.lastX, p.z - m.lastZ) > 1.0) {
+        m.crossingSpec = null;
+        m.baseState = 'walk';
         const match = g.world.nearestEdge(p.x, p.z, 12, p.y);
         if (match && edgeMap.has(match.edge.id)) {
           m.edgeId = match.edge.id;
@@ -325,63 +515,133 @@ export function createPeds(g: PedHost): PedSystem {
           p.x += pushHit.nx * pushHit.depth;
           p.z += pushHit.nz * pushHit.depth;
         }
+        p.y = g.world.surface(p.x, p.z, 0) === 'road' ? CROSS_ROAD_Y : g.world.groundY(p.x, p.z, 0);
         p.walkPhase += dt * 10;
         if (p.stateTimer <= 0) {
           p.stateTimer = 0;
           p.state = m.baseState;
           m.dodgeVx = 0;
           m.dodgeVz = 0;
-          // Re-anchor along the assigned road edge after recovery.
-          const info = edgeMap.get(m.edgeId);
-          if (info && !m.freeHold) {
-            const match = g.world.nearestEdge(p.x, p.z, 18, p.y);
-            if (match && match.edge.id === m.edgeId) {
-              m.s = clamp(match.s, 1.5, Math.max(1.5, info.totalLen - 1.5));
+          if (m.crossingSpec) {
+            // Re-project recovered position onto the crossing axis so the next tick continues smoothly without snapping.
+            const proj = projectOntoCrossing(m.crossingSpec, p.x, p.z);
+            m.crossT = proj.t;
+            m.crossLaneOff = proj.laneOff;
+            if (m.crossPhase === 'wait' && g.world.surface(p.x, p.z, 0) === 'road') {
+              m.crossPhase = 'stride';
+              m.crossDir = proj.t < 0.5 ? -1 : 1;
+              p.state = 'cross';
+              m.baseState = 'cross';
+            }
+          } else {
+            const info = edgeMap.get(m.edgeId);
+            if (info && !m.freeHold) {
+              const match = g.world.nearestEdge(p.x, p.z, 18, p.y);
+              if (match && match.edge.id === m.edgeId) {
+                m.s = clamp(match.s, info.minS, info.maxS);
+              }
             }
           }
+        }
+      } else if (m.crossingSpec) {
+        const c = m.crossingSpec;
+        // Walk phase is green for pedestrians whenever cross-traffic on c.roadHeading has a red signal.
+        const roadSignal = g.world.signalState(c.nodeId, c.roadHeading, simTime);
+        const walkGreen = roadSignal === 'red';
+
+        if (m.crossPhase === 'wait') {
+          const targetLane = clamp(m.crossLaneOff, -1.05, 1.05);
+          if (m.crossLaneOff !== targetLane) {
+            m.crossLaneOff = damp(m.crossLaneOff, targetLane, 2.2, dt);
+          }
+          const pt = sampleCrossingAt(c, m.crossT, m.crossLaneOff);
+          p.x = pt.x;
+          p.z = pt.z;
+          let waitY = g.world.groundY(p.x, p.z, 0);
+          if (g.world.pushOut(p.x, p.z, waitY, 0.4, pushHit)) {
+            p.x += pushHit.nx * pushHit.depth;
+            p.z += pushHit.nz * pushHit.depth;
+            waitY = g.world.groundY(p.x, p.z, 0);
+          }
+          p.y = waitY;
+          p.heading = wrapAngle(Math.atan2(pt.ax * m.crossDir, pt.az * m.crossDir));
+          p.state = 'walk';
+          m.baseState = 'walk';
+          // Wait cleanly on the raised sidewalk until the pedestrian walk signal turns green.
+          if (walkGreen && m.waitCooldown <= 0) {
+            m.crossPhase = 'stride';
+            p.state = 'cross';
+            m.baseState = 'cross';
+          }
+        } else {
+          // Hurry briskly across if traffic signal changes mid-crossing.
+          const strideSpeed = walkGreen ? m.walkSpeed : m.walkSpeed * 1.45;
+          const targetLane = clamp(m.crossLaneOff, -1.05, 1.05);
+          if (m.crossLaneOff !== targetLane) {
+            m.crossLaneOff = damp(m.crossLaneOff, targetLane, 2.2, dt);
+          }
+          const probe = sampleCrossingAt(c, m.crossT, m.crossLaneOff);
+          m.crossT += m.crossDir * (strideSpeed / Math.max(4.0, probe.spanLen)) * dt;
+          p.walkPhase += strideSpeed * 4.4 * dt;
+
+          if (m.crossT >= 1 || m.crossT <= 0) {
+            m.crossT = clamp(m.crossT, 0, 1);
+            m.crossDir = m.crossDir === 1 ? -1 : 1;
+            m.crossPhase = 'wait';
+            m.waitCooldown = 1.6 + rand() * 2.0;
+            p.state = 'walk';
+            m.baseState = 'walk';
+          } else {
+            p.state = 'cross';
+            m.baseState = 'cross';
+          }
+
+          const pt = sampleCrossingAt(c, m.crossT, m.crossLaneOff);
+          p.x = pt.x;
+          p.z = pt.z;
+          let strideY = g.world.surface(p.x, p.z, 0) === 'road' ? CROSS_ROAD_Y : g.world.groundY(p.x, p.z, 0);
+          if (g.world.pushOut(p.x, p.z, strideY, 0.4, pushHit)) {
+            p.x += pushHit.nx * pushHit.depth;
+            p.z += pushHit.nz * pushHit.depth;
+            strideY = g.world.surface(p.x, p.z, 0) === 'road' ? CROSS_ROAD_Y : g.world.groundY(p.x, p.z, 0);
+          }
+          p.y = strideY;
+          p.heading = wrapAngle(Math.atan2(pt.ax * m.crossDir, pt.az * m.crossDir));
         }
       } else {
         p.walkPhase += m.walkSpeed * 4.4 * dt;
         const info = edgeMap.get(m.edgeId);
         if (info && !m.freeHold) {
-          if (m.crossing) {
-            m.crossT += m.crossDir * (m.walkSpeed / Math.max(8, info.edge.width + 3.0)) * dt;
-            if (m.crossT >= 1 || m.crossT <= 0) {
-              m.crossT = clamp(m.crossT, 0, 1);
-              m.crossDir = m.crossDir === 1 ? -1 : 1;
-            }
-            const sample = sampleEdgeAt(info, m.s);
-            const lx = sample.tz;
-            const lz = -sample.tx;
-            const lat = (m.crossT * 2 - 1) * (info.edge.width * 0.5 + 1.5);
-            p.x = sample.x + lx * lat;
-            p.z = sample.z + lz * lat;
-            p.y = Math.abs(lat) < info.edge.width * 0.5 ? 0 : SIDEWALK_Y;
-            p.heading = wrapAngle(Math.atan2(lx * m.crossDir, lz * m.crossDir));
+          // Walk strictly along the road edge sidewalk polyline between intersection setbacks.
+          const minS = info.minS;
+          const maxS = info.maxS;
+          let nextS = m.s + m.dir * m.walkSpeed * dt;
+          if (nextS >= maxS) {
+            nextS = maxS;
+            m.dir = -1;
+          } else if (nextS <= minS) {
+            nextS = minS;
+            m.dir = 1;
+          }
+          const sample = sampleEdgeAt(info, nextS);
+          const lx = sample.tz;
+          const lz = -sample.tx;
+          let nx = sample.x + lx * m.lateral;
+          let nz = sample.z + lz * m.lateral;
+          if (g.world.pushOut(nx, nz, g.world.groundY(nx, nz, 0), 0.35, pushHit)) {
+            nx += pushHit.nx * pushHit.depth;
+            nz += pushHit.nz * pushHit.depth;
+          }
+          // If stepping forward would enter cross-street road asphalt, reverse cleanly on the sidewalk.
+          if (g.world.surface(nx, nz, 0) === 'road' && g.world.surface(p.x, p.z, 0) !== 'road') {
+            m.dir = m.dir === 1 ? -1 : 1;
           } else {
-            // Walk strictly along the road edge sidewalk polyline and bounce cleanly at ends.
-            const minS = 1.5;
-            const maxS = Math.max(minS, info.totalLen - 1.5);
-            m.s += m.dir * m.walkSpeed * dt;
-            if (m.s >= maxS) {
-              m.s = maxS;
-              m.dir = -1;
-            } else if (m.s <= minS) {
-              m.s = minS;
-              m.dir = 1;
-            }
-            const sample = sampleEdgeAt(info, m.s);
-            const lx = sample.tz;
-            const lz = -sample.tx;
-            p.x = sample.x + lx * m.lateral;
-            p.z = sample.z + lz * m.lateral;
-            p.y = SIDEWALK_Y;
-            p.heading = wrapAngle(Math.atan2(sample.tx * m.dir, sample.tz * m.dir));
+            m.s = nextS;
+            p.x = nx;
+            p.z = nz;
           }
-          if (g.world.pushOut(p.x, p.z, p.y, 0.35, pushHit)) {
-            p.x += pushHit.nx * pushHit.depth;
-            p.z += pushHit.nz * pushHit.depth;
-          }
+          p.heading = wrapAngle(Math.atan2(sample.tx * m.dir, sample.tz * m.dir));
+          p.y = g.world.groundY(p.x, p.z, 0);
         }
       }
 

@@ -1,8 +1,9 @@
 /// <reference lib="webworker" />
 import { ShapeUtils, Vector2 } from 'three';
-import { CHUNK_SIZE } from '../core/shared.ts';
-import type { BuildingFootprint, ChunkData, Poly2D, RoadSegment } from '../core/types.ts';
+import { CHUNK_SIZE, clamp } from '../core/shared.ts';
+import type { BuildingFootprint, ChunkData, Poly2D, PropSpot, RoadSegment } from '../core/types.ts';
 import { gunzipBytes } from './load.ts';
+import { PARK_Y, RIVER_Y, SIDEWALK_Y } from './world.ts';
 
 export interface MeshBuffers {
   positions: Float32Array;
@@ -279,83 +280,262 @@ function classPriority(cls: string): number {
   }
 }
 
-function buildRoad(roads: GeometryBuilder, seg: RoadSegment): void {
-  if (seg.elevated) return;
+function polylineCumLengths(pts: [number, number, number][]): number[] {
+  const cum: number[] = [0];
+  let acc = 0;
+  for (let i = 0; i < pts.length - 1; i++) {
+    acc += Math.hypot(pts[i + 1][0] - pts[i][0], pts[i + 1][2] - pts[i][2]);
+    cum.push(acc);
+  }
+  return cum;
+}
+
+function samplePolylineAt(
+  pts: [number, number, number][],
+  cum: number[],
+  s: number,
+): { x: number; y: number; z: number; tx: number; tz: number } {
+  const total = cum[cum.length - 1] || 0;
+  const clamped = clamp(s, 0, total);
+  let idx = 0;
+  for (let i = 0; i < cum.length - 1; i++) {
+    if (clamped <= cum[i + 1] || i === cum.length - 2) {
+      idx = i;
+      break;
+    }
+  }
+  const segLen = cum[idx + 1] - cum[idx];
+  const t = segLen > 1e-5 ? clamp((clamped - cum[idx]) / segLen, 0, 1) : 0;
+  const p0 = pts[idx];
+  const p1 = pts[idx + 1];
+  const dx = p1[0] - p0[0];
+  const dz = p1[2] - p0[2];
+  const inv = segLen > 1e-5 ? 1 / segLen : 1;
+  return {
+    x: p0[0] + dx * t,
+    y: p0[1] + (p1[1] - p0[1]) * t,
+    z: p0[2] + dz * t,
+    tx: segLen > 1e-5 ? dx * inv : 0,
+    tz: segLen > 1e-5 ? dz * inv : 1,
+  };
+}
+
+// Trims a polyline strictly to arc-length range [sStart, sEnd] so junction mouths stay clean.
+function slicePolyline(
+  pts: [number, number, number][],
+  cum: number[],
+  sStart: number,
+  sEnd: number,
+): [number, number, number][] {
+  if (sEnd <= sStart + 0.05 || pts.length < 2) return [];
+  const start = samplePolylineAt(pts, cum, sStart);
+  const end = samplePolylineAt(pts, cum, sEnd);
+  const out: [number, number, number][] = [[start.x, start.y, start.z]];
+  for (let i = 1; i < pts.length - 1; i++) {
+    if (cum[i] > sStart + 0.05 && cum[i] < sEnd - 0.05) {
+      out.push(pts[i]);
+    }
+  }
+  out.push([end.x, end.y, end.z]);
+  return out;
+}
+
+function nearSignalProp(pt: [number, number, number], signals: PropSpot[]): boolean {
+  for (let i = 0; i < signals.length; i++) {
+    const s = signals[i];
+    if (Math.hypot(pt[0] - s.x, pt[2] - s.z) <= 2.5) return true;
+  }
+  return false;
+}
+
+// Draws crisp 2.6 m zebra crosswalk bars and a solid 0.35 m stop bar behind a signalized setback.
+function addZebraAndStopBar(
+  roads: GeometryBuilder,
+  seg: RoadSegment,
+  cum: number[],
+  totalLen: number,
+  stopDist: number,
+  atEndA: boolean,
+  markY: number,
+  whiteCol: RGB,
+): void {
+  const halfW = Math.max(1.5, seg.width * 0.5);
+  const zebraHalfLen = 1.3;
+  const zebraCenterS = atEndA ? stopDist + zebraHalfLen : totalLen - (stopDist + zebraHalfLen);
+  const zSample = samplePolylineAt(seg.pts, cum, zebraCenterS);
+
+  // Bukit Bintang Crossing renders its own aligned scramble box and diagonal crosswalks in ground.ts.
+  if (Math.hypot(zSample.x + 6.0, zSample.z + 10.2) < 14.0) return;
+
+  const tx = zSample.tx;
+  const tz = zSample.tz;
+  const lx = tz;
+  const lz = -tx;
+  const py = zSample.y + markY + 0.002;
+
+  // Zebra crosswalk bars spanning symmetrically between left and right kerbs.
+  const usableHalf = Math.max(0.6, halfW - 0.45);
+  const pitch = 0.90;
+  const barHalfW = 0.21;
+  const count = Math.max(2, Math.floor((usableHalf * 2) / pitch));
+  const totalSpan = (count - 1) * pitch;
+  for (let i = 0; i < count; i++) {
+    const off = -totalSpan * 0.5 + i * pitch;
+    const cx = zSample.x + lx * off;
+    const cz = zSample.z + lz * off;
+    const x0 = cx - tx * zebraHalfLen;
+    const z0 = cz - tz * zebraHalfLen;
+    const x1 = cx + tx * zebraHalfLen;
+    const z1 = cz + tz * zebraHalfLen;
+    roads.addQuad(
+      x0 + lx * barHalfW, py, z0 + lz * barHalfW, whiteCol, 0, 0,
+      x0 - lx * barHalfW, py, z0 - lz * barHalfW, whiteCol, 1, 0,
+      x1 - lx * barHalfW, py, z1 - lz * barHalfW, whiteCol, 1, 1,
+      x1 + lx * barHalfW, py, z1 + lz * barHalfW, whiteCol, 0, 1,
+      0, 1, 0,
+    );
+  }
+
+  // Solid 0.35 m white stop bar across approaching lanes right behind the zebra.
+  const stopBarS = atEndA ? stopDist + 3.05 : totalLen - (stopDist + 3.05);
+  if (stopBarS <= 0.4 || stopBarS >= totalLen - 0.4) return;
+  const isOneWay = seg.oneway || seg.lanesB <= 0;
+  if (atEndA && isOneWay) return;
+
+  const totalLanes = Math.max(1, isOneWay ? seg.lanesF : seg.lanesF + seg.lanesB);
+  const laneW = (halfW * 2) / totalLanes;
+  const dividerLeft = halfW - seg.lanesF * laneW;
+  const spanMin = atEndA ? -halfW + 0.22 : isOneWay ? -halfW + 0.22 : dividerLeft + 0.10;
+  const spanMax = atEndA ? dividerLeft - 0.10 : halfW - 0.22;
+  if (spanMax - spanMin < 0.8) return;
+
+  const sSample = samplePolylineAt(seg.pts, cum, stopBarS);
+  const stx = sSample.tx;
+  const stz = sSample.tz;
+  const slx = stz;
+  const slz = -stx;
+  const barHalfT = 0.175;
+  const spy = sSample.y + markY + 0.002;
+  const bx0 = sSample.x - stx * barHalfT;
+  const bz0 = sSample.z - stz * barHalfT;
+  const bx1 = sSample.x + stx * barHalfT;
+  const bz1 = sSample.z + stz * barHalfT;
+  roads.addQuad(
+    bx0 + slx * spanMax, spy, bz0 + slz * spanMax, whiteCol, 0, 0,
+    bx0 + slx * spanMin, spy, bz0 + slz * spanMin, whiteCol, 1, 0,
+    bx1 + slx * spanMin, spy, bz1 + slz * spanMin, whiteCol, 1, 1,
+    bx1 + slx * spanMax, spy, bz1 + slz * spanMax, whiteCol, 0, 1,
+    0, 1, 0,
+  );
+}
+
+function buildRoad(roads: GeometryBuilder, seg: RoadSegment, signalProps: PropSpot[]): void {
+  if (seg.elevated || seg.pts.length < 2) return;
   let maxY = 0;
   for (const p of seg.pts) {
     if (p[1] > maxY) maxY = p[1];
   }
   if (maxY > 0.25) return;
 
-  const halfW = Math.max(1.5, seg.width * 0.5);
-  const y = 0.018 + classPriority(seg.cls) * 0.004 + (seg.edgeId % 7) * 0.0003;
-  const asphaltBase = seg.cls === 'motorway' || seg.cls === 'trunk' ? 0x2f3540 : 0x383e4a;
-  const centerCol = hexToLinearRgb(asphaltBase);
-  const edgeCol = tint(centerCol, 0.78);
+  const cum = polylineCumLengths(seg.pts);
+  const totalLen = cum[cum.length - 1];
+  if (totalLen < 0.2) return;
 
-  // Split strip across center so gutter darkening sits symmetrically on both kerbs.
+  const halfW = Math.max(1.5, seg.width * 0.5);
+  const y = 0.015 + classPriority(seg.cls) * 0.003 + (seg.edgeId % 7) * 0.0003;
+  // Neutral charcoal asphalt vertex colors with zero cool-blue tint.
+  const asphaltBase = seg.cls === 'motorway' || seg.cls === 'trunk' ? 0x35373b : 0x3d3f44;
+  const centerCol = hexToLinearRgb(asphaltBase);
+  const edgeCol = tint(centerCol, 0.80);
+
+  // Split strip across center so kerbside gutter shading sits symmetrically on both sides.
   addRoadStrip(roads, seg.pts, halfW, 0, y, centerCol, edgeCol);
   addRoadStrip(roads, seg.pts, 0, -halfW, y, edgeCol, centerCol);
 
-  const whiteMark = hexToLinearRgb(0xeae6db);
-  const yellowMark = hexToLinearRgb(0xebb82c);
-  const markY = y + 0.014;
+  const whiteMark = hexToLinearRgb(0xe6e2d8);
+  const yellowMark = hexToLinearRgb(0xd9a524);
+  const markY = y + 0.012;
   const isMajor = seg.cls === 'primary' || seg.cls === 'trunk' || seg.cls === 'motorway';
-  const totalLanes = Math.max(1, seg.oneway ? seg.lanesF : seg.lanesF + seg.lanesB);
+  const isOneWay = seg.oneway || seg.lanesB <= 0;
+  const totalLanes = Math.max(1, isOneWay ? seg.lanesF : seg.lanesF + seg.lanesB);
 
-  // Edge lines on primary/trunk/secondary roads.
-  if (isMajor || seg.cls === 'secondary') {
-    const edgeColMark = isMajor ? yellowMark : tint(whiteMark, 0.8);
-    addRoadStrip(roads, seg.pts, halfW - 0.14, halfW - 0.3, markY, edgeColMark, edgeColMark);
-    addRoadStrip(roads, seg.pts, -halfW + 0.3, -halfW + 0.14, markY, edgeColMark, edgeColMark);
+  const hasSignalA = seg.signalA ?? nearSignalProp(seg.pts[0], signalProps);
+  const hasSignalB = seg.signalB ?? nearSignalProp(seg.pts[seg.pts.length - 1], signalProps);
+
+  const defaultSetback = Math.max(2.0, halfW * 0.65);
+  const rawSa = seg.sa ?? defaultSetback;
+  const rawSb = seg.sb ?? defaultSetback;
+  const maxStop = Math.max(3.0, totalLen * 0.35);
+  const sigDefault = Math.max(3.5, halfW + 1.0);
+  const stopA = clamp(seg.sa ?? sigDefault, 3.0, maxStop);
+  const stopB = clamp(seg.sb ?? sigDefault, 3.0, maxStop);
+  const bothFit = !hasSignalA || !hasSignalB || stopA + stopB + 5.6 <= totalLen;
+
+  const drawZebraA =
+    totalLen >= 7.0 && hasSignalA && stopA + 2.7 <= totalLen && (bothFit || stopA + 1.3 <= totalLen * 0.48);
+  const drawZebraB =
+    totalLen >= 7.0 && hasSignalB && stopB + 2.7 <= totalLen && (bothFit || !hasSignalA);
+
+  if (drawZebraA) {
+    addZebraAndStopBar(roads, seg, cum, totalLen, stopA, true, markY, whiteMark);
+  }
+  if (drawZebraB) {
+    addZebraAndStopBar(roads, seg, cum, totalLen, stopB, false, markY, whiteMark);
   }
 
-  // Lane divider dashes along each segment (skip 1.8m near endpoints to keep junctions clean).
-  if (totalLanes >= 2 && seg.pts.length >= 2) {
+  // Terminate all lane paint strictly behind sa/sb setbacks and signal stop bars.
+  const paintStart = drawZebraA ? stopA + 3.6 : Math.max(rawSa, 1.5);
+  const paintEnd = totalLen - (drawZebraB ? stopB + 3.6 : Math.max(rawSb, 1.5));
+  if (paintEnd <= paintStart + 1.2) return;
+
+  const trimmedPts = slicePolyline(seg.pts, cum, paintStart, paintEnd);
+
+  // Crisp 0.12 m yellow kerb lines on major arteries, thin 0.11 m muted white on secondary roads.
+  if ((isMajor || seg.cls === 'secondary') && trimmedPts.length >= 2) {
+    const edgeColMark = isMajor ? yellowMark : tint(whiteMark, 0.78);
+    const lineW = isMajor ? 0.12 : 0.11;
+    addRoadStrip(roads, trimmedPts, halfW - 0.15, halfW - (0.15 + lineW), markY, edgeColMark, edgeColMark);
+    addRoadStrip(roads, trimmedPts, -halfW + (0.15 + lineW), -halfW + 0.15, markY, edgeColMark, edgeColMark);
+  }
+
+  // Thin 0.11 m off-white lane dashes and center dividers strictly within [paintStart, paintEnd].
+  if (totalLanes >= 2) {
     const laneW = (halfW * 2) / totalLanes;
-    const isTwoWayDividerIdx = seg.oneway ? -1 : seg.lanesF;
+    const isTwoWayDividerIdx = isOneWay ? -1 : seg.lanesF;
+    const dashLen = 2.8;
+    const gapLen = 4.4;
+
     for (let l = 1; l < totalLanes; l++) {
       const offset = halfW - l * laneW;
       const isCenter = l === isTwoWayDividerIdx;
       const col = isCenter && isMajor ? yellowMark : whiteMark;
-      const dashW = isCenter ? 0.09 : 0.065;
-      const dashLen = 3.0;
-      const gapLen = 4.2;
+      const dashHalfW = isCenter ? 0.065 : 0.055;
 
-      for (let i = 0; i < seg.pts.length - 1; i++) {
-        const p0 = seg.pts[i];
-        const p1 = seg.pts[i + 1];
-        const dx = p1[0] - p0[0];
-        const dz = p1[2] - p0[2];
-        const len = Math.hypot(dx, dz);
-        if (len < 6) continue;
-        const tx = dx / len;
-        const tz = dz / len;
-        const lx = tz;
-        const lz = -tx;
+      if (isCenter && isMajor && trimmedPts.length >= 2) {
+        addRoadStrip(roads, trimmedPts, offset + dashHalfW, offset - dashHalfW, markY, col, col);
+        continue;
+      }
 
-        if (isCenter && isMajor) {
-          // Continuous center divider on major two-way KL roads.
-          const a: [number, number, number] = [p0[0] + tx * 1.4, p0[1], p0[2] + tz * 1.4];
-          const b: [number, number, number] = [p1[0] - tx * 1.4, p1[1], p1[2] - tz * 1.4];
-          addRoadStrip(roads, [a, b], offset + dashW, offset - dashW, markY, col, col);
-          continue;
-        }
-
-        for (let s = 2.0; s + dashLen < len - 2.0; s += dashLen + gapLen) {
-          const sx = p0[0] + tx * s + lx * offset;
-          const sz = p0[2] + tz * s + lz * offset;
-          const ex = sx + tx * dashLen;
-          const ez = sz + tz * dashLen;
-          const py = p0[1] + markY;
-          roads.addQuad(
-            sx + lx * dashW, py, sz + lz * dashW, col, 0, 0,
-            sx - lx * dashW, py, sz - lz * dashW, col, 1, 0,
-            ex - lx * dashW, py, ez - lz * dashW, col, 1, 1,
-            ex + lx * dashW, py, ez + lz * dashW, col, 0, 1,
-            0, 1, 0,
-          );
-        }
+      for (let s = paintStart + 0.6; s + dashLen < paintEnd - 0.6; s += dashLen + gapLen) {
+        const a = samplePolylineAt(seg.pts, cum, s);
+        const b = samplePolylineAt(seg.pts, cum, s + dashLen);
+        const lx0 = a.tz;
+        const lz0 = -a.tx;
+        const lx1 = b.tz;
+        const lz1 = -b.tx;
+        const sx = a.x + lx0 * offset;
+        const sz = a.z + lz0 * offset;
+        const ex = b.x + lx1 * offset;
+        const ez = b.z + lz1 * offset;
+        const py0 = a.y + markY;
+        const py1 = b.y + markY;
+        roads.addQuad(
+          sx + lx0 * dashHalfW, py0, sz + lz0 * dashHalfW, col, 0, 0,
+          sx - lx0 * dashHalfW, py0, sz - lz0 * dashHalfW, col, 1, 0,
+          ex - lx1 * dashHalfW, py1, ez - lz1 * dashHalfW, col, 1, 1,
+          ex + lx1 * dashHalfW, py1, ez + lz1 * dashHalfW, col, 0, 1,
+          0, 1, 0,
+        );
       }
     }
   }
@@ -459,13 +639,13 @@ function addSidewalk(base: GeometryBuilder, rawPts: Poly2D): void {
   const pts = cleanPoly(rawPts);
   if (pts.length < 3 || Math.abs(signedArea2D(pts)) < 0.2) return;
 
-  const topCol = hexToLinearRgb(0xb4aea2);
-  const kerbTop = hexToLinearRgb(0x8a847a);
-  const kerbBot = hexToLinearRgb(0x524f49);
+  const topCol = hexToLinearRgb(0xc2bcb0);
+  const kerbTop = hexToLinearRgb(0x9b958a);
+  const kerbBot = hexToLinearRgb(0x55524b);
   const areaSign = signedArea2D(pts) >= 0 ? 1 : -1;
 
-  // Sit sidewalks flush beneath road asphalt (0.018+) so footway ribbons never cut across junctions.
-  addFlatPolygon(base, pts, 0.008, topCol, 0.2);
+  // Raise continuous sidewalks cleanly to +0.14 m with crisp bevelled kerbs dropping to -0.02 m.
+  addFlatPolygon(base, pts, SIDEWALK_Y, topCol, 0.2);
 
   for (let i = 0; i < pts.length; i++) {
     const a = pts[i];
@@ -476,13 +656,17 @@ function addSidewalk(base: GeometryBuilder, rawPts: Poly2D): void {
     if (len < 0.08) continue;
     const nx = (dz / len) * areaSign;
     const nz = (-dx / len) * areaSign;
+    // Slight upward-tilted chamfer normal catches tropical sunlight along the 0.14 m kerb lip.
+    const bx = nx * 0.94;
+    const by = 0.34;
+    const bz = nz * 0.94;
 
     base.addQuad(
-      a[0], -0.06, a[1], kerbBot, 0, 0,
-      b[0], -0.06, b[1], kerbBot, len * 0.3, 0,
-      b[0], 0.008, b[1], kerbTop, len * 0.3, 0.07,
-      a[0], 0.008, a[1], kerbTop, 0, 0.07,
-      nx, 0, nz,
+      a[0], -0.02, a[1], kerbBot, 0, 0,
+      b[0], -0.02, b[1], kerbBot, len * 0.3, 0,
+      b[0], SIDEWALK_Y, b[1], kerbTop, len * 0.3, 0.16,
+      a[0], SIDEWALK_Y, a[1], kerbTop, 0, 0.16,
+      bx, by, bz,
     );
   }
 }
@@ -495,10 +679,10 @@ function addWaterEmbankmentAndSurface(
   const pts = cleanPoly(rawPts);
   if (pts.length < 3 || Math.abs(signedArea2D(pts)) < 0.5) return;
 
-  addFlatPolygon(water, pts, -1.2, hexToLinearRgb(0x3a6a68), 0.05);
+  addFlatPolygon(water, pts, RIVER_Y, hexToLinearRgb(0x3a6a68), 0.05);
 
   const wallBot = hexToLinearRgb(0x282f2c);
-  const wallTop = hexToLinearRgb(0x6c6a63);
+  const wallTop = hexToLinearRgb(0x76736b);
   const areaSign = signedArea2D(pts) >= 0 ? 1 : -1;
 
   for (let i = 0; i < pts.length; i++) {
@@ -508,14 +692,14 @@ function addWaterEmbankmentAndSurface(
     const dz = b[1] - a[1];
     const len = Math.hypot(dx, dz);
     if (len < 0.08) continue;
-    // Inward-facing concrete embankment walls around the recessed river basin.
+    // Inward-facing concrete embankment walls meet the raised +0.14 m riverbank sidewalk cleanly.
     const nx = (-dz / len) * areaSign;
     const nz = (dx / len) * areaSign;
     base.addQuad(
       a[0], -1.28, a[1], wallBot, 0, 0,
       b[0], -1.28, b[1], wallBot, len * 0.15, 0,
-      b[0], 0.02, b[1], wallTop, len * 0.15, 1.3,
-      a[0], 0.02, a[1], wallTop, 0, 1.3,
+      b[0], SIDEWALK_Y, b[1], wallTop, len * 0.15, 1.42,
+      a[0], SIDEWALK_Y, a[1], wallTop, 0, 1.42,
       nx, 0, nz,
     );
   }
@@ -628,7 +812,7 @@ async function handleBuild(req: ChunkBuildRequest): Promise<void> {
 
     const parkCol = hexToLinearRgb(0x315c34);
     for (const park of chunk.parks) {
-      addFlatPolygon(base, park.pts, -0.02, parkCol, 0.06);
+      addFlatPolygon(base, park.pts, PARK_Y, parkCol, 0.06);
     }
 
     for (const poly of chunk.water) {
@@ -645,8 +829,9 @@ async function handleBuild(req: ChunkBuildRequest): Promise<void> {
       }
     }
 
+    const signalProps = chunk.props.filter((p) => p.kind === 'signal');
     for (const seg of chunk.roads) {
-      buildRoad(roads, seg);
+      buildRoad(roads, seg, signalProps);
     }
 
     const roadBuf = roads.build();

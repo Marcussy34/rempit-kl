@@ -51,17 +51,17 @@ type FallbackKind =
 type MapRole = 'albedo' | 'normal' | 'roughness' | 'alpha';
 
 const PBR_BASE_COLORS: Record<Exclude<FallbackKind, 'facadeGlass'>, string> = {
-  asphalt: '#4a4e54',
-  brickPave: '#8e6252',
-  pavers: '#96928a',
-  concrete: '#a09d96',
+  asphalt: '#46494f',
+  brickPave: '#9c6c58',
+  pavers: '#c8c2b6',
+  concrete: '#a8a49c',
   plaster: '#cdc6b8',
   brickWall: '#8f4f3c',
   roofTile: '#9a543f',
   zincRoof: '#7a8086',
   bark: '#5c4636',
   grass: '#4c6d32',
-  leaves: '#3e6f2c',
+  leaves: '#4a7a30',
   palm: '#44792d',
 };
 
@@ -148,15 +148,16 @@ function makeFallbackTexture(
           ctx.fill();
         }
       } else {
-        for (let i = 0; i < 48; i++) {
-          const ang = (i / 48) * Math.PI * 2;
-          const r = size * (0.1 + ((i * 37) % 100) * 0.0028);
+        // Airy bipinnate leaflet cluster fallback with open dappled sky gaps.
+        for (let i = 0; i < 42; i++) {
+          const ang = (i / 42) * Math.PI * 2;
+          const r = size * (0.14 + ((i * 37) % 100) * 0.0028);
           ctx.beginPath();
           ctx.ellipse(
             size * 0.5 + Math.cos(ang) * r,
             size * 0.48 + Math.sin(ang) * r,
-            11,
-            5,
+            7.5,
+            3.5,
             ang,
             0,
             Math.PI * 2,

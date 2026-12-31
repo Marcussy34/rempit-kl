@@ -1,5 +1,6 @@
 import type { InputController } from '../core/input.ts';
 import type { Lang } from '../core/types.ts';
+import { createIcon } from './icons.ts';
 
 export interface TouchCallbacks {
   onCamera(): void;
@@ -43,13 +44,13 @@ export function createTouchControls(
   const btnLeft = document.createElement('button');
   btnLeft.type = 'button';
   btnLeft.className = 'rkl-pad rkl-pad-steer';
-  btnLeft.textContent = '\u25C0';
+  btnLeft.appendChild(createIcon('arrowLeft', 22));
   btnLeft.setAttribute('aria-label', 'Steer Left');
 
   const btnRight = document.createElement('button');
   btnRight.type = 'button';
   btnRight.className = 'rkl-pad rkl-pad-steer';
-  btnRight.textContent = '\u25B6';
+  btnRight.appendChild(createIcon('arrowRight', 22));
   btnRight.setAttribute('aria-label', 'Steer Right');
 
   leftCluster.append(btnLeft, btnRight);

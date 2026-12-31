@@ -140,38 +140,171 @@ function mergeColoredParts(
   return out;
 }
 
-function makeRiderAvatarGeo(): THREE.BufferGeometry {
-  const parts: Array<{ geo: THREE.BufferGeometry; color: number }> = [];
-  const addBox = (
-    w: number,
-    h: number,
-    d: number,
-    x: number,
-    y: number,
-    z: number,
-    color: number,
-  ) => {
-    const g = new THREE.BoxGeometry(w, h, d);
-    g.translate(x, y, z);
-    parts.push({ geo: g, color });
+interface LimbSlice {
+  start: number;
+  count: number;
+  pivotY: number;
+  sign: 1 | -1;
+  amp: number;
+}
+
+interface SculptedFootRider {
+  mesh: THREE.Mesh;
+  geo: THREE.BufferGeometry;
+  material: THREE.MeshStandardMaterial;
+  basePos: Float32Array;
+  slices: LimbSlice[];
+  lastSwing: number;
+}
+
+// Tapered limb geometry pivoted around y = 0 down to y = -len, then placed at its hip/shoulder socket.
+function buildTaperedWalkLimb(rTop: number, rMid: number, rBot: number, len: number): THREE.BufferGeometry {
+  const pts: THREE.Vector2[] = [
+    new THREE.Vector2(0.0, -len),
+    new THREE.Vector2(rBot, -len * 0.96),
+    new THREE.Vector2(rMid, -len * 0.48),
+    new THREE.Vector2(rTop, -len * 0.06),
+    new THREE.Vector2(0.0, 0.025),
+  ];
+  const geo = new THREE.LatheGeometry(pts, 12);
+  geo.computeVertexNormals();
+  return geo;
+}
+
+// Builds a single-draw-call sculpted walking rider avatar with articulated limb vertex slices for stride swing.
+function createSculptedFootRider(): SculptedFootRider {
+  const material = new THREE.MeshStandardMaterial({
+    vertexColors: true,
+    roughness: 0.72,
+    metalness: 0.06,
+  });
+
+  // 1. Torso + commuter sling bag + head with natural hair and street cap.
+  const torsoPts: THREE.Vector2[] = [
+    new THREE.Vector2(0.0, 0.80),
+    new THREE.Vector2(0.145, 0.82),
+    new THREE.Vector2(0.155, 0.98),
+    new THREE.Vector2(0.185, 1.18),
+    new THREE.Vector2(0.20, 1.29),
+    new THREE.Vector2(0.145, 1.35),
+    new THREE.Vector2(0.0, 1.36),
+  ];
+  const jacket = new THREE.LatheGeometry(torsoPts, 14);
+  jacket.scale(1.04, 1.0, 0.66);
+
+  const hips = new THREE.SphereGeometry(0.152, 12, 8);
+  hips.scale(1.04, 0.66, 0.68);
+  hips.translate(0, 0.81, 0);
+
+  const collar = new THREE.CylinderGeometry(0.078, 0.095, 0.055, 12);
+  collar.translate(0, 1.36, -0.005);
+
+  const slingPack = new THREE.BoxGeometry(0.20, 0.28, 0.085);
+  slingPack.rotateZ(-0.22);
+  slingPack.translate(-0.01, 1.12, -0.14);
+
+  const neck = new THREE.CylinderGeometry(0.054, 0.064, 0.11, 10);
+  neck.translate(0, 1.41, 0.005);
+
+  const head = new THREE.SphereGeometry(0.122, 14, 10);
+  head.scale(0.94, 1.08, 1.02);
+  head.translate(0, 1.52, 0.01);
+
+  const capCrown = new THREE.SphereGeometry(0.130, 14, 10, 0, Math.PI * 2, 0, Math.PI * 0.56);
+  capCrown.scale(0.98, 1.05, 1.04);
+  capCrown.translate(0, 1.54, 0.005);
+
+  const capBrim = new THREE.CylinderGeometry(0.115, 0.122, 0.018, 12, 1, false, -Math.PI * 0.35, Math.PI * 0.7);
+  capBrim.translate(0, 1.535, 0.095);
+
+  const torsoGeo = mergeColoredParts([
+    { geo: jacket, color: 0x222832 },
+    { geo: hips, color: 0x243044 },
+    { geo: collar, color: 0x16191f },
+    { geo: slingPack, color: 0x181c23 },
+    { geo: neck, color: 0xc9966f },
+    { geo: head, color: 0xc9966f },
+    { geo: capCrown, color: 0x1c2028 },
+    { geo: capBrim, color: 0x161a22 },
+  ]);
+
+  // 2. Sculpted legs (dark denim jeans + contoured riding sneakers with light rubber soles).
+  const makeLeg = (sx: number): THREE.BufferGeometry => {
+    const leg = buildTaperedWalkLimb(0.078, 0.062, 0.048, 0.73);
+    const shoeUpper = new THREE.BoxGeometry(0.105, 0.068, 0.21);
+    shoeUpper.translate(0, -0.755, 0.035);
+    const shoeSole = new THREE.BoxGeometry(0.112, 0.022, 0.22);
+    shoeSole.translate(0, -0.795, 0.035);
+    const merged = mergeColoredParts([
+      { geo: leg, color: 0x243044 },
+      { geo: shoeUpper, color: 0x262b34 },
+      { geo: shoeSole, color: 0xcfd4dc },
+    ]);
+    merged.translate(sx * 0.095, 0.80, 0);
+    return merged;
   };
+  const legLGeo = makeLeg(1);
+  const legRGeo = makeLeg(-1);
 
-  // Sneakers, jeans, casual jacket, arms, neck, and helmeted rider head (+z forward).
-  addBox(0.14, 0.1, 0.24, -0.11, 0.05, 0.03, 0x22262e);
-  addBox(0.14, 0.1, 0.24, 0.11, 0.05, 0.03, 0x22262e);
-  addBox(0.15, 0.68, 0.15, -0.11, 0.44, 0, 0x293b52);
-  addBox(0.15, 0.68, 0.15, 0.11, 0.44, 0, 0x293b52);
-  addBox(0.42, 0.56, 0.24, 0, 1.06, 0, 0x1d70b8);
-  addBox(0.13, 0.48, 0.13, -0.28, 1.04, 0, 0x1b5c96);
-  addBox(0.13, 0.48, 0.13, 0.28, 1.04, 0, 0x1b5c96);
-  addBox(0.16, 0.08, 0.16, 0, 1.38, 0, 0xc9966f);
+  // 3. Sculpted arms (charcoal jacket sleeves + natural hands).
+  const makeArm = (sx: number): THREE.BufferGeometry => {
+    const sleeve = buildTaperedWalkLimb(0.056, 0.046, 0.036, 0.50);
+    const hand = new THREE.SphereGeometry(0.040, 10, 8);
+    hand.translate(0, -0.52, 0.005);
+    const merged = mergeColoredParts([
+      { geo: sleeve, color: 0x202630 },
+      { geo: hand, color: 0xc9966f },
+    ]);
+    merged.rotateZ(sx * 0.08);
+    merged.translate(sx * 0.205, 1.30, 0);
+    return merged;
+  };
+  const armLGeo = makeArm(1);
+  const armRGeo = makeArm(-1);
 
-  const helmet = new THREE.SphereGeometry(0.165, 10, 8);
-  helmet.translate(0, 1.54, 0);
-  parts.push({ geo: helmet, color: 0xf4f6f9 });
-  addBox(0.24, 0.08, 0.08, 0, 1.53, 0.13, 0x1a2029);
+  // Merge all parts into 1 BufferGeometry while recording each limb's vertex range for articulated stride.
+  const chunks = [torsoGeo, legLGeo, legRGeo, armLGeo, armRGeo];
+  const counts = chunks.map((c) => c.getAttribute('position').count);
+  const totalVerts = counts.reduce((a, b) => a + b, 0);
+  const pos = new Float32Array(totalVerts * 3);
+  const nor = new Float32Array(totalVerts * 3);
+  const col = new Float32Array(totalVerts * 3);
+  let cursor = 0;
+  const starts: number[] = [];
+  for (let i = 0; i < chunks.length; i++) {
+    starts.push(cursor);
+    const g = chunks[i];
+    pos.set(g.getAttribute('position').array as Float32Array, cursor * 3);
+    nor.set(g.getAttribute('normal').array as Float32Array, cursor * 3);
+    col.set(g.getAttribute('color').array as Float32Array, cursor * 3);
+    cursor += counts[i];
+    g.dispose();
+  }
 
-  return mergeColoredParts(parts);
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+  geo.setAttribute('normal', new THREE.BufferAttribute(nor, 3));
+  geo.setAttribute('color', new THREE.BufferAttribute(col, 3));
+  geo.computeBoundingSphere();
+
+  const mesh = new THREE.Mesh(geo, material);
+  mesh.name = 'foot_rider';
+
+  const slices: LimbSlice[] = [
+    { start: starts[1], count: counts[1], pivotY: 0.80, sign: 1, amp: 0.44 },
+    { start: starts[2], count: counts[2], pivotY: 0.80, sign: -1, amp: 0.44 },
+    { start: starts[3], count: counts[3], pivotY: 1.30, sign: -1, amp: 0.36 },
+    { start: starts[4], count: counts[4], pivotY: 1.30, sign: 1, amp: 0.36 },
+  ];
+
+  return {
+    mesh,
+    geo,
+    material,
+    basePos: new Float32Array(pos),
+    slices,
+    lastSwing: 0,
+  };
 }
 
 function edgeLength(edge: RoadEdge): number {
@@ -237,31 +370,52 @@ export function createFoot(g: FootHost): FootSystem {
   let menuIdx = 0;
   let walkClock = 0;
   const hit: PushHit = { nx: 0, nz: 0, depth: 0, kind: 'building' };
+  const hubHit: PushHit = { nx: 0, nz: 0, depth: 0, kind: 'building' };
   const tmpVec: Vec3 = { x: 0, y: 0, z: 0 };
 
-  // Optional lightweight visuals: 1 draw call rider mesh + 1 draw call hub rings.
-  let riderMesh: THREE.Mesh | null = null;
-  let riderGeo: THREE.BufferGeometry | null = null;
-  let riderMat: THREE.MeshStandardMaterial | null = null;
+  // Resolves the sidewalk interaction point for a hub so hub rings and [E] proximity share one source of truth.
+  function resolveHubSpotPos(h: HubSpot): { x: number; z: number } {
+    let rx = h.x;
+    let rz = h.z;
+    if (
+      (h.kind === 'mamak' || h.kind === 'tapau') &&
+      typeof h.heading === 'number' &&
+      Number.isFinite(h.heading)
+    ) {
+      const fx = rx + Math.sin(h.heading) * 1.9;
+      const fz = rz + Math.cos(h.heading) * 1.9;
+      const hy = g.world.groundY(fx, fz, h.y ?? 0);
+      if (g.world.surface(fx, fz, hy) !== 'road' && !g.world.pushOut(fx, fz, hy, 0.45, hubHit)) {
+        return { x: fx, z: fz };
+      }
+    }
+    if (g.world.surface(rx, rz, 0) === 'road') {
+      const m = g.world.nearestEdge(rx, rz, 20, 0);
+      if (m) {
+        const side = (rx - m.x) * m.tz + (rz - m.z) * -m.tx >= 0 ? 1 : -1;
+        const off = m.edge.width * 0.5 + 1.4;
+        rx = m.x + m.tz * off * side;
+        rz = m.z - m.tx * off * side;
+      }
+    }
+    return { x: rx, z: rz };
+  }
+
+  // Optional lightweight visuals: articulated walking rider avatar + 1 draw call hub rings.
+  let riderAvatar: SculptedFootRider | null = null;
   let hubRings: THREE.InstancedMesh | null = null;
   let hubRingGeo: THREE.RingGeometry | null = null;
   let hubRingMat: THREE.MeshBasicMaterial | null = null;
 
   if (g.scene) {
-    riderGeo = makeRiderAvatarGeo();
-    riderMat = new THREE.MeshStandardMaterial({
-      vertexColors: true,
-      roughness: 0.62,
-      metalness: 0.08,
-    });
-    riderMesh = new THREE.Mesh(riderGeo, riderMat);
-    riderMesh.name = 'foot_rider';
-    riderMesh.visible = false;
-    g.scene.add(riderMesh);
+    riderAvatar = createSculptedFootRider();
+    riderAvatar.mesh.visible = false;
+    g.scene.add(riderAvatar.mesh);
 
     const hubs = g.world.city.hubs;
     if (hubs.length > 0) {
-      hubRingGeo = new THREE.RingGeometry(1.4, 2.0, 24);
+      // Subtle sidewalk hub ground marker anchored cleanly off road asphalt.
+      hubRingGeo = new THREE.RingGeometry(0.85, 1.08, 28);
       hubRingGeo.rotateX(-Math.PI * 0.5);
       hubRingMat = new THREE.MeshBasicMaterial({
         color: 0xffffff,
@@ -269,6 +423,9 @@ export function createFoot(g: FootHost): FootSystem {
         opacity: 0.55,
         side: THREE.DoubleSide,
         depthWrite: false,
+        polygonOffset: true,
+        polygonOffsetFactor: -2,
+        polygonOffsetUnits: -2,
       });
       hubRings = new THREE.InstancedMesh(hubRingGeo, hubRingMat, hubs.length);
       hubRings.name = 'kl_hub_rings';
@@ -277,8 +434,9 @@ export function createFoot(g: FootHost): FootSystem {
       const color = new THREE.Color();
       for (let i = 0; i < hubs.length; i++) {
         const h = hubs[i];
-        const hy = h.y ?? g.world.groundY(h.x, h.z, 0);
-        mat4.makeTranslation(h.x, hy + 0.06, h.z);
+        const pos = resolveHubSpotPos(h);
+        const hy = g.world.groundY(pos.x, pos.z, h.y ?? 0);
+        mat4.makeTranslation(pos.x, hy + 0.018, pos.z);
         hubRings.setMatrixAt(i, mat4);
         color.setHex(hubRingColor(h.kind));
         hubRings.setColorAt(i, color);
@@ -326,9 +484,10 @@ export function createFoot(g: FootHost): FootSystem {
     const hubs = g.world.city.hubs;
     for (let i = 0; i < hubs.length; i++) {
       const h = hubs[i];
-      const hy = h.y ?? g.world.groundY(h.x, h.z, 0);
+      const pos = resolveHubSpotPos(h);
+      const hy = h.y ?? g.world.groundY(pos.x, pos.z, 0);
       if (Math.abs(py - hy) > 2.5) continue;
-      const d = Math.hypot(px - h.x, pz - h.z);
+      const d = Math.hypot(px - pos.x, pz - pos.z);
       if (d <= closestD) {
         closestD = d;
         closest = h;
@@ -351,14 +510,38 @@ export function createFoot(g: FootHost): FootSystem {
   }
 
   function syncRiderVisual(): void {
-    if (!riderMesh) return;
-    riderMesh.visible = state.active;
+    if (!riderAvatar) return;
+    riderAvatar.mesh.visible = state.active;
     if (!state.active) return;
     const moving = state.speed > 0.25 ? 1 : 0;
-    const bob = moving ? Math.abs(Math.sin(walkClock * 9.5)) * 0.065 : 0;
-    const sway = moving ? Math.sin(walkClock * 9.5) * 0.05 : 0;
-    riderMesh.position.set(state.x, state.y + bob, state.z);
-    riderMesh.rotation.set(moving * 0.06, state.heading, sway);
+    const swing = moving ? Math.sin(walkClock * 8.5) : 0;
+    const bob = moving ? Math.abs(swing) * 0.042 : 0;
+    const sway = moving ? swing * 0.035 : 0;
+    riderAvatar.mesh.position.set(state.x, state.y + bob, state.z);
+    riderAvatar.mesh.rotation.set(moving * 0.04, state.heading, sway);
+
+    // Articulate leg and arm walk swing in-place inside the single BufferGeometry (1 draw call).
+    if (Math.abs(swing - riderAvatar.lastSwing) > 1e-4) {
+      const posAttr = riderAvatar.geo.getAttribute('position') as THREE.BufferAttribute;
+      const arr = posAttr.array as Float32Array;
+      const base = riderAvatar.basePos;
+      for (const slice of riderAvatar.slices) {
+        const ang = swing * slice.sign * slice.amp;
+        const c = Math.cos(ang);
+        const s = Math.sin(ang);
+        const end = slice.start + slice.count;
+        for (let v = slice.start; v < end; v++) {
+          const o = v * 3;
+          const dy = base[o + 1] - slice.pivotY;
+          const dz = base[o + 2];
+          arr[o] = base[o];
+          arr[o + 1] = slice.pivotY + dy * c - dz * s;
+          arr[o + 2] = dy * s + dz * c;
+        }
+      }
+      posAttr.needsUpdate = true;
+      riderAvatar.lastSwing = swing;
+    }
   }
 
   function dismount(): boolean {
@@ -809,14 +992,12 @@ export function createFoot(g: FootHost): FootSystem {
   }
 
   function dispose(): void {
-    if (riderMesh) {
-      g.scene?.remove(riderMesh);
-      riderMesh = null;
+    if (riderAvatar) {
+      g.scene?.remove(riderAvatar.mesh);
+      riderAvatar.geo.dispose();
+      riderAvatar.material.dispose();
+      riderAvatar = null;
     }
-    riderGeo?.dispose();
-    riderMat?.dispose();
-    riderGeo = null;
-    riderMat = null;
 
     if (hubRings) {
       g.scene?.remove(hubRings);

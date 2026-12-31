@@ -1,9 +1,11 @@
 import { describe, expect, it } from 'vitest';
+import * as THREE from 'three';
+import { createKapcaiModel } from '../src/actors/kapcai.ts';
 import { EventBus } from '../src/core/events.ts';
 import { createInput } from '../src/core/input.ts';
 import { G, QUALITY } from '../src/core/shared.ts';
 import type { BuildingFootprint, CityData, Vec3 } from '../src/core/types.ts';
-import { createWorld } from '../src/world/world.ts';
+import { createWorld, ROAD_Y, SIDEWALK_Y } from '../src/world/world.ts';
 import { createBike, type BikeObstacle } from '../src/game/bike.ts';
 
 function makeFlatCity(halfSize = 250): CityData {
@@ -348,5 +350,82 @@ describe('kapcai bike physics and coordinates', () => {
 
     bike.dispose();
     input.dispose();
+  });
+
+  it('transitions smoothly across road and raised 0.14 m sidewalk kerbs without crashing or burying tires', () => {
+    const { bike, input, world } = makeBikeHarness(250);
+    // Start on road (x = 5, width = 14 so road edge is x = 7.15) heading east onto raised sidewalk.
+    bike.place(5.0, 0, Math.PI * 0.5, ROAD_Y);
+    bike.state.vx = 6.5;
+    bike.state.vz = 0;
+    bike.state.speed = 6.5;
+    bike.state.kmh = 6.5 * 3.6;
+    input.setTouch({ throttle: 0.25, brake: 0, steer: 0 });
+
+    expect(world.groundY(5.0, 0, 0)).toBe(ROAD_Y);
+    expect(world.groundY(10.0, 0, 0)).toBeCloseTo(SIDEWALK_Y, 4);
+
+    let crossedKerbFrames = 0;
+    let maxStepJump = 0;
+    let prevY = bike.state.y;
+    for (let i = 0; i < 60; i++) {
+      bike.update(1 / 60);
+      expect(bike.state.crashed).toBe(false);
+      expect(bike.state.grounded).toBe(true);
+      expect(bike.state.onElevated).toBe(false);
+      maxStepJump = Math.max(maxStepJump, Math.abs(bike.state.y - prevY));
+      prevY = bike.state.y;
+      if (bike.state.x > 7.5) crossedKerbFrames++;
+    }
+
+    // Reached raised sidewalk smoothly with tires resting cleanly near SIDEWALK_Y (0.14 m).
+    expect(crossedKerbFrames).toBeGreaterThan(15);
+    expect(bike.state.x).toBeGreaterThan(9.5);
+    expect(bike.state.y).toBeGreaterThanOrEqual(SIDEWALK_Y - 0.005);
+    expect(bike.state.y).toBeLessThanOrEqual(SIDEWALK_Y + 0.005);
+    // Kerb rise must be damped smoothly rather than snapping all 0.14 m in one 60 Hz frame.
+    expect(maxStepJump).toBeLessThan(0.10);
+
+    // Ride back west onto the road and verify prompt descent back to ROAD_Y (0.0 m) within 0.12 s.
+    bike.place(7.4, 0, -Math.PI * 0.5, SIDEWALK_Y);
+    bike.state.vx = -6.5;
+    bike.state.speed = 6.5;
+    bike.state.kmh = 6.5 * 3.6;
+    for (let i = 0; i < 10; i++) {
+      bike.update(1 / 60);
+      expect(bike.state.crashed).toBe(false);
+      expect(bike.state.grounded).toBe(true);
+    }
+    expect(bike.state.x).toBeLessThan(6.8);
+    expect(bike.state.y).toBeLessThan(0.015);
+
+    bike.dispose();
+    input.dispose();
+  });
+
+  it('builds createKapcaiModel with zero exposed shoulder/elbow joint spheres and a ground contact shadow quad', () => {
+    const model = createKapcaiModel(QUALITY.high);
+    const riderGroup = model.group.getObjectByName('kapcai-rider');
+    expect(riderGroup).toBeDefined();
+
+    // Verify jointInst (4-instance SphereGeometry batch for shoulders/elbows) has been completely removed.
+    const sphereInsts: THREE.InstancedMesh[] = [];
+    riderGroup?.traverse((obj) => {
+      if (obj instanceof THREE.InstancedMesh && obj.geometry instanceof THREE.SphereGeometry) {
+        sphereInsts.push(obj);
+      }
+    });
+    expect(sphereInsts.some((inst) => inst.count === 4)).toBe(false);
+
+    // Verify soft radial ground contact shadow quad exists flat under the bike root.
+    const shadow = model.group.getObjectByName('kapcai-contact-shadow');
+    expect(shadow).toBeInstanceOf(THREE.Mesh);
+    if (shadow instanceof THREE.Mesh) {
+      expect(shadow.position.y).toBeCloseTo(0.025, 3);
+      const mat = shadow.material as THREE.MeshBasicMaterial;
+      expect(mat.depthWrite).toBe(false);
+    }
+
+    model.dispose();
   });
 });

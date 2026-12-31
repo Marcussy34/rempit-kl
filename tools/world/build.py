@@ -13,7 +13,7 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Any
 
-from shapely.geometry import LineString, MultiPolygon, Polygon, box
+from shapely.geometry import LineString, MultiPolygon, Point, Polygon, box
 from shapely.ops import unary_union
 from shapely.strtree import STRtree
 
@@ -124,6 +124,17 @@ CLASS_LANE_WIDTH = {
 
 NUM_RE = re.compile(r"-?\d+(?:\.\d+)?")
 TRUTHY = {"yes", "true", "1", "viaduct"}
+SHOP_AMENITIES = {
+    "restaurant",
+    "cafe",
+    "fast_food",
+    "clinic",
+    "pharmacy",
+    "bank",
+    "food_court",
+    "marketplace",
+}
+STATION_RAILWAY_TAGS = {"station", "stop", "tram_stop", "halt"}
 
 
 def _r1(val: float) -> float:
@@ -314,6 +325,43 @@ def parse_building_height(tags: dict[str, Any], district: str, osm_id: int = 0) 
     else:
         h = 12.0 + r * 30.0
     return _r1(max(4.0, h))
+
+
+def parse_min_height(tags: dict[str, Any], h: float) -> float:
+    """Parse OSM min_height or building:min_level safely into [0, h - 2.0)."""
+    for key in ("min_height", "building:min_height"):
+        raw = tags.get(key)
+        if raw is not None:
+            text = str(raw).strip().lower()
+            val = _safe_float(text)
+            if val is None:
+                return 0.0
+            if "ft" in text or "feet" in text or "'" in text:
+                val *= 0.3048
+            if val <= 0.0 or val >= h - 2.0:
+                return 0.0
+            rounded = _r1(val)
+            return rounded if 0.0 <= rounded < h - 2.0 else 0.0
+
+    raw_min_lvl = tags.get("building:min_level")
+    if raw_min_lvl is not None:
+        first = str(raw_min_lvl).split(";")[0]
+        lvls = _safe_float(first)
+        if lvls is not None and lvls > 0.0:
+            val = lvls * 3.5
+            if 0.0 < val < h - 2.0:
+                rounded = _r1(val)
+                return rounded if 0.0 <= rounded < h - 2.0 else 0.0
+    return 0.0
+
+
+def _clean_tag_str(raw: Any, max_len: int = 32, lower: bool = False) -> str:
+    if raw is None:
+        return ""
+    text = str(raw).strip()
+    if not text or len(text) > max_len:
+        return ""
+    return text.lower() if lower else text
 
 
 def classify_building_style(tags: dict[str, Any], district: str, h: float) -> str:
@@ -566,17 +614,11 @@ def _iter_polygons(geom: Any) -> list[Polygon]:
     return []
 
 
-def _poly_to_coords(poly: Polygon, simplify_tol: float = 0.25) -> list[list[float]] | None:
-    if poly.is_empty or poly.area < 4.0:
+def _coords_from_exterior(poly: Polygon, min_area: float = 4.0) -> list[list[float]] | None:
+    """Quantize polygon exterior ring to 0.1 m and repair any rounding self-touch."""
+    if poly.is_empty or poly.area < min_area:
         return None
-    if simplify_tol > 0:
-        simplified = poly.simplify(simplify_tol, preserve_topology=True)
-        parts = _iter_polygons(simplified)
-        if not parts:
-            return None
-        poly = max(parts, key=lambda p: p.area)
     coords = list(poly.exterior.coords)
-    # Remove duplicate closing point because Poly2D rings are implicit closed loops.
     if len(coords) >= 2 and coords[0] == coords[-1]:
         coords = coords[:-1]
     rounded: list[list[float]] = []
@@ -588,7 +630,119 @@ def _poly_to_coords(poly: Polygon, simplify_tol: float = 0.25) -> list[list[floa
         rounded.pop()
     if len(rounded) < 3:
         return None
+
+    test_poly = Polygon(rounded)
+    if not test_poly.is_valid:
+        repaired = _iter_polygons(test_poly.buffer(0))
+        repaired = [p for p in repaired if p.area >= min_area]
+        if not repaired:
+            return None
+        best = max(repaired, key=lambda p: p.area)
+        rcoords = list(best.exterior.coords)
+        if len(rcoords) >= 2 and rcoords[0] == rcoords[-1]:
+            rcoords = rcoords[:-1]
+        rounded = []
+        for x, z in rcoords:
+            rx, rz = _r1(x), _r1(z)
+            if not rounded or (rx != rounded[-1][0] or rz != rounded[-1][1]):
+                rounded.append([rx, rz])
+        if len(rounded) >= 2 and rounded[0] == rounded[-1]:
+            rounded.pop()
+        if len(rounded) < 3:
+            return None
+        test_poly = Polygon(rounded)
+        if not test_poly.is_valid:
+            return None
+
+    if test_poly.is_empty or test_poly.area < min_area:
+        return None
     return rounded
+
+
+def _poly_to_coords(poly: Polygon, simplify_tol: float = 0.25, min_area: float = 4.0) -> list[list[float]] | None:
+    if poly.is_empty or poly.area < min_area:
+        return None
+    if simplify_tol > 0:
+        simplified = poly.simplify(simplify_tol, preserve_topology=True)
+        parts = [p for p in _iter_polygons(simplified) if p.area >= min_area]
+        if not parts:
+            return None
+        poly = max(parts, key=lambda p: p.area)
+    return _coords_from_exterior(poly, min_area=min_area)
+
+
+def _split_polygon_holes(poly: Polygon, min_area: float = 10.0, depth: int = 0) -> list[Polygon]:
+    """Recursively bisect polygons with interior holes into hole-free simple Polygons."""
+    if poly.is_empty:
+        return []
+    if not poly.is_valid:
+        poly = poly.buffer(0)
+
+    out: list[Polygon] = []
+    for p in _iter_polygons(poly):
+        if p.area < min_area:
+            continue
+        kept_holes = [r for r in p.interiors if Polygon(r).area >= 2.0]
+        if not kept_holes or depth >= 24:
+            clean_ext = Polygon(p.exterior)
+            if not clean_ext.is_valid:
+                clean_ext = clean_ext.buffer(0)
+            for ep in _iter_polygons(clean_ext):
+                if ep.area >= min_area:
+                    out.append(Polygon(ep.exterior))
+            continue
+
+        clean_p = Polygon(p.exterior, kept_holes)
+        if not clean_p.is_valid:
+            clean_p = clean_p.buffer(0)
+            for sub in _iter_polygons(clean_p):
+                out.extend(_split_polygon_holes(sub, min_area=min_area, depth=depth + 1))
+            continue
+
+        hole_ring = max(clean_p.interiors, key=lambda r: Polygon(r).area)
+        hole_poly = Polygon(hole_ring)
+        rep = hole_poly.representative_point()
+        hx, hz = rep.x, rep.y
+        minx, minz, maxx, maxz = clean_p.bounds
+        hminx, hminz, hmaxx, hmaxz = hole_poly.bounds
+
+        if (maxx - minx) >= (maxz - minz):
+            rx = _r1(hx)
+            cut_x = rx if (hminx + 0.02 < rx < hmaxx - 0.02) else hx
+            halves = (
+                clean_p.intersection(box(minx - 1.0, minz - 1.0, cut_x, maxz + 1.0)),
+                clean_p.intersection(box(cut_x, minz - 1.0, maxx + 1.0, maxz + 1.0)),
+            )
+        else:
+            rz = _r1(hz)
+            cut_z = rz if (hminz + 0.02 < rz < hmaxz - 0.02) else hz
+            halves = (
+                clean_p.intersection(box(minx - 1.0, minz - 1.0, maxx + 1.0, cut_z)),
+                clean_p.intersection(box(minx - 1.0, cut_z, maxx + 1.0, maxz + 1.0)),
+            )
+
+        for half in halves:
+            for sub in _iter_polygons(half):
+                if sub.area >= min_area:
+                    out.extend(_split_polygon_holes(sub, min_area=min_area, depth=depth + 1))
+    return out
+
+
+def _sidewalk_geom_to_rings(geom: Any, simplify_tol: float = 0.45, min_area: float = 10.0) -> list[list[list[float]]]:
+    """Convert chunk sidewalk geometry into simplified, valid, hole-free Poly2D rings."""
+    rings: list[list[list[float]]] = []
+    for poly in _iter_polygons(geom):
+        for piece in _split_polygon_holes(poly, min_area=min_area):
+            simplified = piece.simplify(simplify_tol, preserve_topology=True)
+            for sp in _iter_polygons(simplified):
+                if sp.area < min_area:
+                    continue
+                sub_pieces = _split_polygon_holes(sp, min_area=min_area) if len(sp.interiors) > 0 else [sp]
+                for leaf in sub_pieces:
+                    coords = _coords_from_exterior(leaf, min_area=min_area)
+                    if coords is not None:
+                        rings.append(coords)
+    return rings
 
 
 def _is_monorail_underground(tags: dict[str, Any]) -> bool:
@@ -762,12 +916,185 @@ def _nearest_edge_snap(
     return _search(require_name=False)
 
 
+def _regular_ogon(cx: float, cz: float, radius: float, sides: int = 8, phase: float = 0.0) -> list[list[float]]:
+    pts: list[list[float]] = []
+    for i in range(sides):
+        ang = phase + (i / sides) * math.pi * 2.0
+        pts.append([_r1(cx + math.cos(ang) * radius), _r1(cz + math.sin(ang) * radius)])
+    return pts
+
+
+def _combined_label(tags: dict[str, Any]) -> str:
+    keys = (
+        "name",
+        "name:en",
+        "name:ms",
+        "alt_name",
+        "old_name",
+        "official_name",
+        "full_name",
+        "short_name",
+        "wikipedia",
+    )
+    return " | ".join(str(tags.get(k, "")).strip() for k in keys if tags.get(k)).lower()
+
+
+def _hero_anchors_xy() -> dict[str, tuple[float, float]]:
+    by_id = {lm["id"]: (to_x(lm["lon"]), to_z(lm["lat"])) for lm in LANDMARKS_GEO}
+    return {
+        "petronas": by_id["petronas"],
+        "kl_tower": by_id["kl_tower"],
+        "merdeka_118": by_id["merdeka_118"],
+        "trx": by_id["trx"],
+        "dataran_merdeka": by_id["dataran_merdeka"],
+    }
+
+
+def _classify_hero_mall_tag(poly: Polygon, tags: dict[str, Any], h: float) -> str | None:
+    """Return 1:1 mall heroTag ('lot10' | 'pavilion' | 'suria_klcc') for kept KL mall podiums."""
+    label = _combined_label(tags)
+    wikidata = str(tags.get("wikidata", "")).strip()
+    cx, cz = poly.centroid.x, poly.centroid.y
+
+    if ("lot 10" in label or wikidata == "Q535177") and math.hypot(cx - 71.8, cz - 28.1) < 220.0:
+        return "lot10"
+
+    if (
+        (
+            "pavilion kuala lumpur" in label
+            or "pavilion kl" in label
+            or "pavilion elite" in label
+            or wikidata == "Q7155871"
+        )
+        and not any(excl in label for excl in ("residences", "suites", "hotel", "tower", "ceylon", "square"))
+        and h <= 48.0
+        and math.hypot(cx - 235.8, cz - (-261.3)) < 280.0
+    ):
+        return "pavilion"
+
+    if ("suria klcc" in label or wikidata == "Q1306924") and h <= 45.0:
+        return "suria_klcc"
+
+    return None
+
+
+def _classify_suppressed_hero(
+    poly: Polygon,
+    tags: dict[str, Any],
+    h: float,
+    anchors: dict[str, tuple[float, float]],
+) -> str | None:
+    """Identify exact freestanding custom hero tower/station footprints to omit from chunk buildings."""
+    if _classify_hero_mall_tag(poly, tags, h) is not None:
+        return None
+
+    label = _combined_label(tags)
+    wikidata = str(tags.get("wikidata", "")).strip()
+    ref_up = str(tags.get("ref", "")).strip().upper()
+    has_explicit_name = bool(str(tags.get("name") or tags.get("name:en") or "").strip())
+    cx, cz = poly.centroid.x, poly.centroid.y
+
+    # 1. MR6 Bukit Bintang Monorail station footprint (rendered by monorail.ts).
+    if (
+        ref_up == "MR6"
+        or "mr6" in label
+        or "bukit bintang monorail" in label
+        or (
+            str(tags.get("building", "")).strip().lower() == "train_station"
+            and str(tags.get("station", "")).strip().lower() == "monorail"
+            and math.hypot(cx - 21.2, cz - 58.4) < 90.0
+        )
+    ):
+        return "mr6"
+
+    # 2. Bangunan Sultan Abdul Samad (rendered by buildDataranMerdeka in heritage.ts).
+    if "sultan abdul samad" in label or wikidata == "Q615958":
+        return "sultan_abdul_samad"
+    if (
+        not has_explicit_name
+        and math.hypot(cx - (-1864.4), cz - (-183.0)) <= 45.0
+        and poly.distance(Point(-1864.4, -183.0)) <= 15.0
+    ):
+        return "sultan_abdul_samad"
+
+    # 3. The Exchange 106 (TRX).
+    trx_x, trx_z = anchors["trx"]
+    d_trx = math.hypot(cx - trx_x, cz - trx_z)
+    if (
+        (("exchange 106" in label and "gallery" not in label) or "trx signature tower" in label or wikidata == "Q27670200")
+        and d_trx <= 65.0
+    ):
+        return "trx"
+    if not has_explicit_name and d_trx <= 48.0 and poly.distance(Point(trx_x, trx_z)) <= 22.0:
+        return "trx"
+
+    # 4. Merdeka 118.
+    m_x, m_z = anchors["merdeka_118"]
+    d_m118 = math.hypot(cx - m_x, cz - m_z)
+    if (
+        (
+            "merdeka 118" in label
+            or "merdeka maybank" in label
+            or "kl 118" in label
+            or "pnb 118" in label
+            or wikidata == "Q7969454"
+        )
+        and "118 mall" not in label
+        and d_m118 <= 65.0
+    ):
+        return "merdeka_118"
+    if not has_explicit_name and d_m118 <= 58.0 and poly.distance(Point(m_x, m_z)) <= 22.0:
+        return "merdeka_118"
+
+    # 5. Menara Kuala Lumpur / KL Tower.
+    klt_x, klt_z = anchors["kl_tower"]
+    d_klt = math.hypot(cx - klt_x, cz - klt_z)
+    if (
+        (
+            "kuala lumpur tower" in label
+            or "menara kuala lumpur" in label
+            or "menara kl" in label
+            or "kl tower" in label
+            or wikidata == "Q745016"
+        )
+        and d_klt <= 65.0
+    ):
+        return "kl_tower"
+    if not has_explicit_name and d_klt <= 55.0 and poly.distance(Point(klt_x, klt_z)) <= 24.0:
+        return "kl_tower"
+
+    # 6. Petronas Twin Towers tall shafts (keep Menara 3 Petronas and Suria KLCC untouched).
+    pet_x, pet_z = anchors["petronas"]
+    d_pet = math.hypot(cx - pet_x, cz - pet_z)
+    if not any(excl in label for excl in ("menara 3", "tower 3", "petronas 3", "carigali", "suria klcc")):
+        if (
+            "menara berkembar petronas" in label
+            or "petronas twin" in label
+            or "petronas towers" in label
+            or wikidata == "Q83063"
+        ) and d_pet <= 75.0:
+            return "petronas"
+        if h > 45.0 and d_pet <= 70.0 and (not has_explicit_name or "petronas" in label):
+            cos_r = math.cos(0.38)
+            sin_r = math.sin(0.38)
+            t1 = Point(pet_x - 30.0 * cos_r, pet_z + 30.0 * sin_r)
+            t2 = Point(pet_x + 30.0 * cos_r, pet_z - 30.0 * sin_r)
+            if min(poly.distance(t1), poly.distance(t2), poly.distance(Point(pet_x, pet_z))) <= 26.0:
+                return "petronas"
+
+    return None
+
+
 def build_world_data(raw: dict[str, Any]) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
     """Compile parsed Overpass JSON into (city_dict, chunks_by_key)."""
     elements = raw.get("elements", [])
     osm_nodes_ll: dict[int, tuple[float, float]] = {}
     osm_nodes_xy: dict[int, tuple[float, float]] = {}
     signal_node_ids: set[int] = set()
+    raw_bus_stops: list[tuple[float, float, dict[str, Any]]] = []
+    raw_stations: list[tuple[int, float, float, dict[str, Any]]] = []
+    raw_trees: list[tuple[float, float]] = []
+    shop_points: list[Point] = []
     raw_ways: list[dict[str, Any]] = []
     raw_rels: list[dict[str, Any]] = []
     ways_by_id: dict[int, dict[str, Any]] = {}
@@ -780,10 +1107,27 @@ def build_world_data(raw: dict[str, Any]) -> tuple[dict[str, Any], dict[str, dic
             lon = el.get("lon")
             if isinstance(lat, (int, float)) and isinstance(lon, (int, float)):
                 if math.isfinite(lat) and math.isfinite(lon):
-                    osm_nodes_ll[eid] = (float(lat), float(lon))
-                    osm_nodes_xy[eid] = (to_x(float(lon)), to_z(float(lat)))
-                    if el.get("tags", {}).get("highway") == "traffic_signals":
-                        signal_node_ids.add(eid)
+                    f_lat, f_lon = float(lat), float(lon)
+                    nx, nz = to_x(f_lon), to_z(f_lat)
+                    osm_nodes_ll[eid] = (f_lat, f_lon)
+                    osm_nodes_xy[eid] = (nx, nz)
+                    ntags = el.get("tags") or {}
+                    if ntags:
+                        hw = str(ntags.get("highway", "")).strip().lower()
+                        if hw == "traffic_signals":
+                            signal_node_ids.add(eid)
+                        elif hw == "bus_stop":
+                            raw_bus_stops.append((nx, nz, ntags))
+                        rail = str(ntags.get("railway", "")).strip().lower()
+                        if rail in STATION_RAILWAY_TAGS:
+                            prio = 0 if rail == "station" else 1
+                            raw_stations.append((prio, nx, nz, ntags))
+                        if str(ntags.get("natural", "")).strip().lower() == "tree":
+                            raw_trees.append((nx, nz))
+                        shop_val = str(ntags.get("shop", "")).strip().lower()
+                        amenity_val = str(ntags.get("amenity", "")).strip().lower()
+                        if (shop_val and shop_val != "no") or amenity_val in SHOP_AMENITIES:
+                            shop_points.append(Point(nx, nz))
         elif etype == "way" and isinstance(eid, int):
             raw_ways.append(el)
             ways_by_id[eid] = el
@@ -889,7 +1233,6 @@ def build_world_data(raw: dict[str, Any]) -> tuple[dict[str, Any], dict[str, dic
     nodes_out: dict[int, dict[str, Any]] = {}
     edges_out: list[dict[str, Any]] = []
     major_ground_geoms: list[Any] = []
-    sidewalk_source_geoms: list[tuple[LineString, float]] = []
     node_incident_dirs: dict[int, list[tuple[float, str]]] = defaultdict(list)
 
     edge_id_counter = 1
@@ -975,7 +1318,6 @@ def build_world_data(raw: dict[str, Any]) -> tuple[dict[str, Any], dict[str, dic
 
             if not elev and cls in MAJOR_ROAD_CLASSES:
                 major_ground_geoms.append(ls2d.buffer(width * 0.5 + 1.5, cap_style="round", join_style="round"))
-                sidewalk_source_geoms.append((ls2d, width))
 
     # Build traffic signal groups (real OSM signals plus major 3+ arm intersections).
     signals_out: list[dict[str, Any]] = []
@@ -1020,15 +1362,67 @@ def build_world_data(raw: dict[str, Any]) -> tuple[dict[str, Any], dict[str, dic
             }
         )
 
+    # Compute per-edge sa and sb junction mouth setbacks from widest crossing road arms.
+    incident_edges_by_node: dict[int, list[tuple[dict[str, Any], float]]] = defaultdict(list)
+    edge_lengths: dict[int, float] = {}
+    edge_end_angles: dict[int, tuple[float, float]] = {}
+    for edge in edges_out:
+        pts = edge["pts"]
+        p0, p1 = pts[0], pts[1]
+        pe0, pe1 = pts[-2], pts[-1]
+        ang_a = math.atan2(p1[0] - p0[0], p1[2] - p0[2])
+        ang_b = math.atan2(pe0[0] - pe1[0], pe0[2] - pe1[2])
+        elen = sum(math.hypot(q[0] - p[0], q[2] - p[2]) for p, q in zip(pts, pts[1:]))
+        edge_lengths[edge["id"]] = elen
+        edge_end_angles[edge["id"]] = (ang_a, ang_b)
+        incident_edges_by_node[edge["a"]].append((edge, ang_a))
+        incident_edges_by_node[edge["b"]].append((edge, ang_b))
+
+    def _calc_end_setback(edge: dict[str, Any], nid: int, out_ang: float, elen: float) -> float:
+        node = nodes_out.get(nid)
+        if node is None or (not node.get("junction") and not node.get("signal")):
+            return 0.0
+        others = [
+            (oe, oang)
+            for oe, oang in incident_edges_by_node.get(nid, [])
+            if oe["id"] != edge["id"] and bool(oe["elevated"]) == bool(edge["elevated"])
+        ]
+        crossing_half_widths: list[float] = []
+        straight_ang = out_ang + math.pi
+        for oe, oang in others:
+            diff_from_straight = abs(((oang - straight_ang + math.pi) % (2.0 * math.pi)) - math.pi)
+            if diff_from_straight > 0.28:
+                crossing_half_widths.append(oe["width"] * 0.5)
+        if crossing_half_widths:
+            raw_s = _clamp(max(crossing_half_widths) + 1.5, 0.0, elen * 0.35)
+        elif node.get("signal"):
+            raw_s = _clamp(3.0, 0.0, elen * 0.35)
+        else:
+            raw_s = 0.0
+        return _r1(raw_s)
+
+    for edge in edges_out:
+        elen = edge_lengths[edge["id"]]
+        ang_a, ang_b = edge_end_angles[edge["id"]]
+        sa = _calc_end_setback(edge, edge["a"], ang_a, elen)
+        sb = _calc_end_setback(edge, edge["b"], ang_b, elen)
+        if sa + sb >= elen * 0.85:
+            scale = (elen * 0.75) / max(0.1, sa + sb)
+            sa = _r1(sa * scale)
+            sb = _r1(sb * scale)
+        edge["sa"] = sa
+        edge["sb"] = sb
+
     # Build STRtree of ground-level major road corridors for building setback trimming.
     road_tree = STRtree(major_ground_geoms) if major_ground_geoms else None
 
     # 2. Extract monorail spline.
     monorail_pts = _extract_monorail(raw_ways, osm_nodes_xy)
 
-    # 3. Extract parks, water bodies, and rivers.
+    # 3. Extract parks, water bodies, rivers, and pedestrian plazas.
     parks_polys: list[tuple[Polygon, str]] = []
     water_polys: list[Polygon] = []
+    plaza_chunks: set[tuple[int, int]] = set()
 
     def _add_poly_feature(poly: Polygon, kind: str, name: str = "") -> None:
         if poly.is_empty or not poly.intersects(world_box):
@@ -1054,6 +1448,9 @@ def build_world_data(raw: dict[str, Any]) -> tuple[dict[str, Any], dict[str, dic
         natural = str(tags.get("natural", "")).strip().lower()
         leisure = str(tags.get("leisure", "")).strip().lower()
         landuse = str(tags.get("landuse", "")).strip().lower()
+        hw = str(tags.get("highway", "")).strip().lower()
+        place = str(tags.get("place", "")).strip().lower()
+        area_yes = str(tags.get("area", "")).strip().lower() in {"yes", "true", "1"}
         name = str(tags.get("name", "")).strip()
 
         if (natural == "water" or waterway == "riverbank") and is_closed:
@@ -1075,6 +1472,14 @@ def build_world_data(raw: dict[str, Any]) -> tuple[dict[str, Any], dict[str, dic
                 poly = poly.buffer(0)
             for p in _iter_polygons(poly):
                 _add_poly_feature(p, "park", name)
+        elif is_closed and (place == "square" or (hw in {"pedestrian", "footway"} and area_yes)):
+            poly = Polygon([osm_nodes_xy[nid] for nid in nds])
+            if not poly.is_valid:
+                poly = poly.buffer(0)
+            if not poly.is_empty and poly.intersects(world_box):
+                minx, minz, maxx, maxz = poly.intersection(world_box).bounds
+                for cx, cz in _intersect_chunks_for_bbox(minx, minz, maxx, maxz):
+                    plaza_chunks.add((cx, cz))
 
     for rel in raw_rels:
         tags = rel.get("tags") or {}
@@ -1100,8 +1505,11 @@ def build_world_data(raw: dict[str, Any]) -> tuple[dict[str, Any], dict[str, dic
         for poly in _stitch_rings(outer_ways, osm_nodes_xy):
             _add_poly_feature(poly, kind, name)
 
-    # 4. Extract buildings (ways + multipolygon relations), set back from major ground roads.
+    # 4. Extract buildings and building:part tiers, exact hero classification, and shop proximity.
     chunks: dict[str, dict[str, Any]] = {}
+    hero_anchors = _hero_anchors_xy()
+    shop_tree = STRtree(shop_points) if shop_points else None
+    suppressed_hero_polys: dict[str, tuple[Polygon, float]] = {}
 
     def _get_chunk(cx: int, cz: int) -> dict[str, Any]:
         k = _chunk_key(cx, cz)
@@ -1111,34 +1519,64 @@ def build_world_data(raw: dict[str, Any]) -> tuple[dict[str, Any], dict[str, dic
             chunks[k] = ch
         return ch
 
-    def _process_building(poly: Polygon, tags: dict[str, Any], osm_id: int) -> None:
+    for cx, cz in plaza_chunks:
+        _get_chunk(cx, cz)
+
+    def _prepare_footprint_polys(poly: Polygon, min_area: float = 8.0) -> list[Polygon]:
         if poly.is_empty:
-            return
-        # Repair invalid self-intersecting rings before spatial predicates like intersects().
+            return []
         if not poly.is_valid:
             poly = poly.buffer(0)
         if poly.is_empty or not poly.intersects(world_box):
-            return
-        # Skip tiny sheds or giant bogus footprints.
-        if poly.area < 12.0 or poly.area > 180000.0:
-            return
-        centroid = poly.centroid
-        if not (
-            BOUNDS_M["minX"] <= centroid.x <= BOUNDS_M["maxX"]
-            and BOUNDS_M["minZ"] <= centroid.y <= BOUNDS_M["maxZ"]
-        ):
-            return
+            return []
+        out: list[Polygon] = []
+        for p in _iter_polygons(poly):
+            if min_area <= p.area <= 180000.0 and p.intersects(world_box):
+                c = p.centroid
+                if (
+                    BOUNDS_M["minX"] <= c.x <= BOUNDS_M["maxX"]
+                    and BOUNDS_M["minZ"] <= c.y <= BOUNDS_M["maxZ"]
+                ):
+                    out.append(p)
+        return out
 
-        # Trim building back slightly from ground-level major roads to leave clean sidewalks.
+    def _poly_height(poly: Polygon, tags: dict[str, Any], osm_id: int) -> tuple[str, float]:
+        cx_m, cz_m = poly.centroid.x, poly.centroid.y
+        lat = ORIGIN["lat"] - cz_m / 110574.0
+        lon = ORIGIN["lon"] + cx_m / (math.cos(math.radians(ORIGIN["lat"])) * 111320.0)
+        district = classify_district(lat, lon)
+        return district, parse_building_height(tags, district, osm_id)
+
+    def _record_suppressed_hero(hero_id: str, poly: Polygon, h: float, tags: dict[str, Any]) -> None:
+        if hero_id not in {"trx", "merdeka_118"}:
+            return
+        has_name = bool(str(tags.get("name") or tags.get("name:en") or "").strip())
+        if not has_name or poly.area > 6500.0:
+            return
+        prev = suppressed_hero_polys.get(hero_id)
+        if prev is None or h > prev[1]:
+            suppressed_hero_polys[hero_id] = (poly, h)
+
+    def _emit_building(
+        poly: Polygon,
+        tags: dict[str, Any],
+        osm_id: int,
+        inherited_hero_tag: str | None = None,
+    ) -> None:
+        if poly.area < 10.0 or poly.area > 180000.0:
+            return
+        district, h = _poly_height(poly, tags, osm_id)
+        min_h = parse_min_height(tags, h)
+
+        # Trim ground-level buildings slightly back from major road corridors to preserve sidewalks.
         trimmed: Any = poly
-        if road_tree is not None:
+        if min_h < 5.0 and road_tree is not None:
             hit_idxs = road_tree.query(poly, predicate="intersects")
             if len(hit_idxs) > 0:
                 corridor = unary_union([major_ground_geoms[int(i)] for i in hit_idxs])
                 diff = poly.difference(corridor)
-                parts = [p for p in _iter_polygons(diff) if p.area >= 12.0]
+                parts = [p for p in _iter_polygons(diff) if p.area >= 10.0]
                 if not parts:
-                    # Keep trimmed original only if corridor swallowed a tiny sliver building.
                     return
                 trimmed = max(parts, key=lambda p: p.area)
 
@@ -1146,7 +1584,7 @@ def build_world_data(raw: dict[str, Any]) -> tuple[dict[str, Any], dict[str, dic
         if not parts:
             return
         main_poly = max(parts, key=lambda p: p.area)
-        pts = _poly_to_coords(main_poly, simplify_tol=0.25)
+        pts = _poly_to_coords(main_poly, simplify_tol=0.28, min_area=8.0)
         if not pts:
             return
 
@@ -1154,39 +1592,90 @@ def build_world_data(raw: dict[str, Any]) -> tuple[dict[str, Any], dict[str, dic
         lat = ORIGIN["lat"] - cz_m / 110574.0
         lon = ORIGIN["lon"] + cx_m / (math.cos(math.radians(ORIGIN["lat"])) * 111320.0)
         district = classify_district(lat, lon)
-        h = parse_building_height(tags, district, osm_id)
-        style = classify_building_style(tags, district, h)
+        style_tags = dict(tags)
+        if "building" not in style_tags and "building:part" in style_tags:
+            bp_val = str(style_tags["building:part"]).strip().lower()
+            style_tags["building"] = bp_val if bp_val not in {"yes", "true", "1"} else "yes"
+        style = classify_building_style(style_tags, district, h)
+
         b_obj: dict[str, Any] = {
             "pts": pts,
             "h": h,
             "district": district,
             "style": style,
         }
+        if min_h > 0.0:
+            b_obj["minH"] = min_h
+
         name = str(tags.get("name", "")).strip()
         if name:
             b_obj["name"] = name
 
+        color = _clean_tag_str(tags.get("building:colour") or tags.get("colour"), max_len=32, lower=False)
+        if color:
+            b_obj["color"] = color
+
+        material = _clean_tag_str(tags.get("building:material") or tags.get("material"), max_len=24, lower=True)
+        if material:
+            b_obj["material"] = material
+
+        roof_shape = _clean_tag_str(tags.get("roof:shape"), max_len=24, lower=True)
+        if roof_shape:
+            b_obj["roofShape"] = roof_shape
+
+        hero_tag = _classify_hero_mall_tag(main_poly, tags, h)
+        if hero_tag is None and inherited_hero_tag is not None:
+            if inherited_hero_tag != "suria_klcc" or h <= 45.0:
+                hero_tag = inherited_hero_tag
+        if hero_tag:
+            b_obj["heroTag"] = hero_tag
+
+        has_shops = False
+        shop_self = str(tags.get("shop", "")).strip().lower()
+        amenity_self = str(tags.get("amenity", "")).strip().lower()
+        if (shop_self and shop_self != "no") or amenity_self in SHOP_AMENITIES:
+            has_shops = True
+        elif min_h == 0.0 and shop_tree is not None:
+            bminx, bminz, bmaxx, bmaxz = main_poly.bounds
+            qbox = box(bminx - 12.0, bminz - 12.0, bmaxx + 12.0, bmaxz + 12.0)
+            near_idxs = shop_tree.query(qbox, predicate="intersects")
+            if any(main_poly.distance(shop_points[int(i)]) <= 12.0 for i in near_idxs):
+                has_shops = True
+        if has_shops:
+            b_obj["hasShops"] = True
+
         chx, chz = _chunk_of(cx_m, cz_m)
         _get_chunk(chx, chz)["buildings"].append(b_obj)
 
+    parent_buildings: list[dict[str, Any]] = []
+    part_buildings: list[dict[str, Any]] = []
+
     for w in raw_ways:
         tags = w.get("tags") or {}
-        if "building" not in tags or str(tags.get("building")).lower() == "no":
-            continue
         if is_tunnel_or_indoor(tags):
+            continue
+        has_bld = "building" in tags and str(tags.get("building")).strip().lower() != "no"
+        has_part = "building:part" in tags and str(tags.get("building:part")).strip().lower() != "no"
+        if not has_bld and not has_part:
             continue
         nds = [nid for nid in w.get("nodes", []) if nid in osm_nodes_xy]
         ring = _clean_ring([osm_nodes_xy[nid] for nid in nds])
         if not ring:
             continue
-        poly = Polygon(ring)
-        _process_building(poly, tags, w["id"])
+        for p in _prepare_footprint_polys(Polygon(ring), min_area=12.0 if has_bld else 8.0):
+            rec = {"poly": p, "tags": tags, "id": w["id"]}
+            if has_bld:
+                parent_buildings.append(rec)
+            else:
+                part_buildings.append(rec)
 
     for rel in raw_rels:
         tags = rel.get("tags") or {}
-        if "building" not in tags or str(tags.get("building")).lower() == "no":
-            continue
         if is_tunnel_or_indoor(tags):
+            continue
+        has_bld = "building" in tags and str(tags.get("building")).strip().lower() != "no"
+        has_part = "building:part" in tags and str(tags.get("building:part")).strip().lower() != "no"
+        if not has_bld and not has_part:
             continue
         outer_ways = []
         for m in rel.get("members", []):
@@ -1195,13 +1684,157 @@ def build_world_data(raw: dict[str, Any]) -> tuple[dict[str, Any], dict[str, dic
                 if mw:
                     outer_ways.append(mw.get("nodes", []))
         for poly in _stitch_rings(outer_ways, osm_nodes_xy):
-            _process_building(poly, tags, rel["id"])
+            for p in _prepare_footprint_polys(poly, min_area=12.0 if has_bld else 8.0):
+                rec = {"poly": p, "tags": tags, "id": rel["id"]}
+                if has_bld:
+                    parent_buildings.append(rec)
+                else:
+                    part_buildings.append(rec)
 
-    # 5. Populate chunk roads, sidewalks, parks, water, and sparse props.
+    parts_by_parent: dict[int, list[dict[str, Any]]] = defaultdict(list)
+    orphan_parts: list[dict[str, Any]] = []
+    parent_tree = STRtree([pb["poly"] for pb in parent_buildings]) if parent_buildings else None
+
+    for part in part_buildings:
+        ppoly = part["poly"]
+        best_idx: int | None = None
+        best_ov = 0.0
+        max_ov_ratio = 0.0
+        if parent_tree is not None:
+            cand_idxs = parent_tree.query(ppoly, predicate="intersects")
+            for raw_idx in cand_idxs:
+                idx = int(raw_idx)
+                ov = ppoly.intersection(parent_buildings[idx]["poly"]).area
+                ratio = ov / max(1e-6, ppoly.area)
+                if ratio > max_ov_ratio:
+                    max_ov_ratio = ratio
+                if ratio >= 0.5 and ov > best_ov:
+                    best_ov = ov
+                    best_idx = idx
+        if best_idx is not None:
+            parts_by_parent[best_idx].append(part)
+        elif max_ov_ratio < 0.25:
+            orphan_parts.append(part)
+
+    for pidx, parent in enumerate(parent_buildings):
+        ppoly = parent["poly"]
+        ptags = parent["tags"]
+        pid = parent["id"]
+        _dist, ph = _poly_height(ppoly, ptags, pid)
+        sup_hero = _classify_suppressed_hero(ppoly, ptags, ph, hero_anchors)
+        if sup_hero is not None:
+            _record_suppressed_hero(sup_hero, ppoly, ph, ptags)
+            continue
+
+        parent_hero_tag = _classify_hero_mall_tag(ppoly, ptags, ph)
+        assigned_parts = parts_by_parent.get(pidx, [])
+        valid_parts: list[tuple[Polygon, dict[str, Any], int]] = []
+        for child in assigned_parts:
+            cpoly = child["poly"]
+            merged_tags = {
+                k: v
+                for k, v in ptags.items()
+                if k
+                not in {
+                    "height",
+                    "building:levels",
+                    "min_height",
+                    "building:min_height",
+                    "building:min_level",
+                }
+            }
+            merged_tags.update(child["tags"])
+            _cdist, ch_h = _poly_height(cpoly, merged_tags, child["id"])
+            csup = _classify_suppressed_hero(cpoly, child["tags"], ch_h, hero_anchors)
+            if csup is not None:
+                _record_suppressed_hero(csup, cpoly, ch_h, child["tags"])
+                continue
+            valid_parts.append((cpoly, merged_tags, child["id"]))
+
+        if valid_parts:
+            cov_union = unary_union([cp.intersection(ppoly) for cp, _ct, _cid in valid_parts])
+            if cov_union.area >= 0.5 * ppoly.area:
+                for cp, ct, cid in valid_parts:
+                    _emit_building(cp, ct, cid, inherited_hero_tag=parent_hero_tag)
+                continue
+
+        _emit_building(ppoly, ptags, pid, inherited_hero_tag=parent_hero_tag)
+
+    for orphan in orphan_parts:
+        opoly = orphan["poly"]
+        otags = orphan["tags"]
+        oid = orphan["id"]
+        _odist, oh = _poly_height(opoly, otags, oid)
+        osup = _classify_suppressed_hero(opoly, otags, oh, hero_anchors)
+        if osup is not None:
+            _record_suppressed_hero(osup, opoly, oh, otags)
+            continue
+        _emit_building(opoly, otags, oid)
+
+    # Assemble compact heroColliders for freestanding custom hero towers.
+    pet_x, pet_z = hero_anchors["petronas"]
+    cos_pet = math.cos(0.38)
+    sin_pet = math.sin(0.38)
+    dat_x, dat_z = hero_anchors["dataran_merdeka"]
+    trx_x, trx_z = hero_anchors["trx"]
+    m118_x, m118_z = hero_anchors["merdeka_118"]
+    klt_x, klt_z = hero_anchors["kl_tower"]
+
+    trx_pts = (
+        _poly_to_coords(suppressed_hero_polys["trx"][0], simplify_tol=0.35)
+        if "trx" in suppressed_hero_polys
+        else None
+    ) or _regular_ogon(trx_x, trx_z, 31.0, sides=8, phase=0.24)
+    m118_pts = (
+        _poly_to_coords(suppressed_hero_polys["merdeka_118"][0], simplify_tol=0.35)
+        if "merdeka_118" in suppressed_hero_polys
+        else None
+    ) or _regular_ogon(m118_x, m118_z, 26.0, sides=6, phase=-0.35)
+
+    hero_colliders_out: list[dict[str, Any]] = [
+        {
+            "id": "petronas_1",
+            "pts": _regular_ogon(pet_x - 30.0 * cos_pet, pet_z + 30.0 * sin_pet, 22.5, sides=8, phase=0.38),
+            "h": 452.0,
+        },
+        {
+            "id": "petronas_2",
+            "pts": _regular_ogon(pet_x + 30.0 * cos_pet, pet_z - 30.0 * sin_pet, 22.5, sides=8, phase=0.38),
+            "h": 452.0,
+        },
+        {
+            "id": "kl_tower",
+            "pts": _regular_ogon(klt_x, klt_z, 24.0, sides=8),
+            "h": 335.0,
+        },
+        {
+            "id": "merdeka_118",
+            "pts": m118_pts,
+            "h": _r1(suppressed_hero_polys["merdeka_118"][1]) if "merdeka_118" in suppressed_hero_polys else 642.0,
+        },
+        {
+            "id": "trx",
+            "pts": trx_pts,
+            "h": _r1(suppressed_hero_polys["trx"][1]) if "trx" in suppressed_hero_polys else 446.0,
+        },
+        {
+            "id": "sultan_abdul_samad",
+            "pts": [
+                [_r1(dat_x + 40.0), _r1(dat_z - 59.0)],
+                [_r1(dat_x + 56.0), _r1(dat_z - 59.0)],
+                [_r1(dat_x + 56.0), _r1(dat_z + 59.0)],
+                [_r1(dat_x + 40.0), _r1(dat_z + 59.0)],
+            ],
+            "h": 41.0,
+        },
+    ]
+
+    # 5. Populate chunk roads, continuous hole-free sidewalks, parks, water, and props.
+    ground_road_cutouts: list[Any] = []
     for edge in edges_out:
         xs = [p[0] for p in edge["pts"]]
         zs = [p[2] for p in edge["pts"]]
-        seg = {
+        seg: dict[str, Any] = {
             "edgeId": edge["id"],
             "pts": edge["pts"],
             "width": edge["width"],
@@ -1210,32 +1843,36 @@ def build_world_data(raw: dict[str, Any]) -> tuple[dict[str, Any], dict[str, dic
             "oneway": edge["oneway"],
             "cls": edge["cls"],
             "elevated": edge["elevated"],
+            "sa": edge["sa"],
+            "sb": edge["sb"],
         }
+        if nodes_out.get(edge["a"], {}).get("signal"):
+            seg["signalA"] = True
+        if nodes_out.get(edge["b"], {}).get("signal"):
+            seg["signalB"] = True
         for cx, cz in _intersect_chunks_for_bbox(min(xs), min(zs), max(xs), max(zs)):
             _get_chunk(cx, cz)["roads"].append(seg)
 
-    # Sidewalk ribbons along major ground-level roads clipped per chunk.
-    sw_by_chunk: dict[tuple[int, int], list[Polygon]] = defaultdict(list)
-    for ls2d, width in sidewalk_source_geoms:
-        road_buf = ls2d.buffer(width * 0.5, cap_style="flat", join_style="round")
-        outer_buf = ls2d.buffer(width * 0.5 + 2.1, cap_style="flat", join_style="round")
-        strip = outer_buf.difference(road_buf)
-        minx, minz, maxx, maxz = strip.bounds
-        for cx, cz in _intersect_chunks_for_bbox(minx, minz, maxx, maxz):
-            cbox = box(cx * CHUNK_SIZE, cz * CHUNK_SIZE, (cx + 1) * CHUNK_SIZE, (cz + 1) * CHUNK_SIZE)
-            if strip.intersects(cbox):
-                clipped = strip.intersection(cbox)
-                for p in _iter_polygons(clipped):
-                    if p.area >= 12.0:
-                        sw_by_chunk[(cx, cz)].append(p)
-
-    for (cx, cz), polys in sw_by_chunk.items():
-        ch = _get_chunk(cx, cz)
-        # Keep sidewalk polygons compact and non-bloated per chunk.
-        for p in polys[:48]:
-            coords = _poly_to_coords(p, simplify_tol=0.6)
-            if coords:
-                ch["sidewalks"].append(coords)
+        if not edge["elevated"]:
+            ls2d = LineString([(p[0], p[2]) for p in edge["pts"]])
+            if ls2d.length >= 0.4:
+                ground_road_cutouts.append(
+                    ls2d.buffer(edge["width"] * 0.5 + 0.12, quad_segs=4, cap_style="round", join_style="round")
+                )
+        else:
+            pts = edge["pts"]
+            for p0, p1 in zip(pts, pts[1:]):
+                if min(p0[1], p1[1]) < 0.45:
+                    sub_ls = LineString([(p0[0], p0[2]), (p1[0], p1[2])])
+                    if sub_ls.length >= 0.2:
+                        ground_road_cutouts.append(
+                            sub_ls.buffer(
+                                edge["width"] * 0.5 + 0.25,
+                                quad_segs=4,
+                                cap_style="round",
+                                join_style="round",
+                            )
+                        )
 
     for poly, name in parks_polys:
         minx, minz, maxx, maxz = poly.bounds
@@ -1259,6 +1896,32 @@ def build_world_data(raw: dict[str, Any]) -> tuple[dict[str, Any], dict[str, dic
                     coords = _poly_to_coords(p, simplify_tol=0.6)
                     if coords:
                         _get_chunk(cx, cz)["water"].append(coords)
+
+    # Continuous hole-free urban sidewalks filling every chunk outside ground roads, parks, and water.
+    cutout_geoms: list[Any] = [*ground_road_cutouts, *(p for p, _n in parks_polys), *water_polys]
+    cutout_tree = STRtree(cutout_geoms) if cutout_geoms else None
+    for ch in list(chunks.values()):
+        cx, cz = ch["cx"], ch["cz"]
+        cbox = box(cx * CHUNK_SIZE, cz * CHUNK_SIZE, (cx + 1) * CHUNK_SIZE, (cz + 1) * CHUNK_SIZE)
+        if not cbox.intersects(world_box):
+            continue
+        has_ground_road = any(not r["elevated"] for r in ch["roads"])
+        if not has_ground_road and not ch["buildings"] and not ch["parks"] and (cx, cz) not in plaza_chunks:
+            continue
+        envelope = cbox.intersection(world_box)
+        if envelope.is_empty or envelope.area < 10.0:
+            continue
+        if cutout_tree is not None:
+            pad_cbox = envelope.buffer(2.0)
+            hit_idxs = cutout_tree.query(envelope, predicate="intersects")
+            if len(hit_idxs) > 0:
+                local_cut = unary_union([cutout_geoms[int(i)].intersection(pad_cbox) for i in hit_idxs])
+                rem = envelope.difference(local_cut)
+            else:
+                rem = envelope
+        else:
+            rem = envelope
+        ch["sidewalks"].extend(_sidewalk_geom_to_rings(rem, simplify_tol=0.45, min_area=10.0))
 
     # Signal and sparse streetlamp props inside chunks.
     for sig in signals_out:
@@ -1298,6 +1961,130 @@ def build_world_data(raw: dict[str, Any]) -> tuple[dict[str, Any], dict[str, dic
                 )
                 pos += step
             acc = (acc + seg_len) % step
+
+    # Real OSM bus_stop, station, and tree props.
+    bus_stops_out: list[dict[str, Any]] = []
+    bus_positions: list[tuple[float, float]] = []
+    for nx, nz, btags in raw_bus_stops:
+        if not (
+            BOUNDS_M["minX"] <= nx <= BOUNDS_M["maxX"]
+            and BOUNDS_M["minZ"] <= nz <= BOUNDS_M["maxZ"]
+        ):
+            continue
+        snapped_edge, sx, _sy, sz, heading = _nearest_edge_snap(
+            nx, nz, edges_out, max_dist=48.0, elevated=False
+        )
+        if snapped_edge is not None:
+            # Left normal of forward tangent (sin(heading), cos(heading)) is (cos(heading), -sin(heading)).
+            lx = math.cos(heading)
+            lz = -math.sin(heading)
+            side_dot = (nx - sx) * lx + (nz - sz) * lz
+            sign = 1.0 if side_dot >= -0.05 else -1.0
+            kerb_off = snapped_edge["width"] * 0.5 + 1.2
+            bx = _r1(sx + lx * sign * kerb_off)
+            bz = _r1(sz + lz * sign * kerb_off)
+            b_head = heading if sign > 0 else ((heading + math.pi + math.pi) % (2.0 * math.pi) - math.pi)
+        else:
+            bx, bz, b_head = _r1(nx), _r1(nz), 0.0
+
+        if not (
+            BOUNDS_M["minX"] <= bx <= BOUNDS_M["maxX"]
+            and BOUNDS_M["minZ"] <= bz <= BOUNDS_M["maxZ"]
+        ):
+            continue
+        if any(math.hypot(bx - px, bz - pz) < 18.0 for px, pz in bus_positions):
+            continue
+        bus_positions.append((bx, bz))
+        bname = str(btags.get("name") or btags.get("ref") or "").strip()
+        spot: dict[str, Any] = {
+            "kind": "bus_stop",
+            "x": bx,
+            "z": bz,
+            "heading": round(b_head, 2),
+        }
+        if bname:
+            spot["name"] = bname
+        bus_stops_out.append(spot)
+        chx, chz = _chunk_of(bx, bz)
+        _get_chunk(chx, chz)["props"].append(spot)
+
+    stations_out: list[dict[str, Any]] = []
+    station_positions: list[tuple[float, float]] = []
+    for _prio, nx, nz, stags in sorted(raw_stations, key=lambda item: item[0]):
+        if not (
+            BOUNDS_M["minX"] <= nx <= BOUNDS_M["maxX"]
+            and BOUNDS_M["minZ"] <= nz <= BOUNDS_M["maxZ"]
+        ):
+            continue
+        sname = str(stags.get("name") or stags.get("name:en") or stags.get("ref") or "").strip()
+        if not sname:
+            continue
+        snapped_edge, sx, _sy, sz, heading = _nearest_edge_snap(
+            nx, nz, edges_out, max_dist=55.0, elevated=False
+        )
+        tx, tz, thead = _r1(nx), _r1(nz), 0.0
+        if snapped_edge is not None:
+            thead = round(heading, 2)
+            d_road = math.hypot(nx - sx, nz - sz)
+            min_clear = snapped_edge["width"] * 0.5 + 1.6
+            if d_road < min_clear:
+                lx = math.cos(heading)
+                lz = -math.sin(heading)
+                side_dot = (nx - sx) * lx + (nz - sz) * lz
+                sign = 1.0 if side_dot >= 0.0 else -1.0
+                tx = _r1(sx + lx * sign * min_clear)
+                tz = _r1(sz + lz * sign * min_clear)
+        if not (
+            BOUNDS_M["minX"] <= tx <= BOUNDS_M["maxX"]
+            and BOUNDS_M["minZ"] <= tz <= BOUNDS_M["maxZ"]
+        ):
+            continue
+        if any(math.hypot(tx - px, tz - pz) < 35.0 for px, pz in station_positions):
+            continue
+        station_positions.append((tx, tz))
+        st_spot: dict[str, Any] = {
+            "kind": "station",
+            "x": tx,
+            "z": tz,
+            "heading": thead,
+            "name": sname,
+        }
+        stations_out.append(st_spot)
+        chx, chz = _chunk_of(tx, tz)
+        _get_chunk(chx, chz)["props"].append(st_spot)
+
+    road_water_cutouts = [*ground_road_cutouts, *water_polys]
+    road_water_tree = STRtree(road_water_cutouts) if road_water_cutouts else None
+    tree_grid: dict[tuple[int, int], list[tuple[float, float]]] = defaultdict(list)
+    for nx, nz in raw_trees:
+        if not (
+            BOUNDS_M["minX"] <= nx <= BOUNDS_M["maxX"]
+            and BOUNDS_M["minZ"] <= nz <= BOUNDS_M["maxZ"]
+        ):
+            continue
+        tx, tz = _r1(nx), _r1(nz)
+        gx, gz = int(math.floor(tx / 8.0)), int(math.floor(tz / 8.0))
+        too_close = False
+        for dx in (-1, 0, 1):
+            for dz in (-1, 0, 1):
+                for px, pz in tree_grid.get((gx + dx, gz + dz), ()):
+                    if math.hypot(tx - px, tz - pz) < 4.5:
+                        too_close = True
+                        break
+                if too_close:
+                    break
+            if too_close:
+                break
+        if too_close:
+            continue
+        if road_water_tree is not None:
+            pt = Point(tx, tz)
+            hits = road_water_tree.query(pt, predicate="intersects")
+            if len(hits) > 0:
+                continue
+        tree_grid[(gx, gz)].append((tx, tz))
+        chx, chz = _chunk_of(tx, tz)
+        _get_chunk(chx, chz)["props"].append({"kind": "tree", "x": tx, "z": tz})
 
     # 6. Project curated landmarks, hubs, cameras, and routes.
     landmarks_out: list[dict[str, Any]] = []
@@ -1407,6 +2194,9 @@ def build_world_data(raw: dict[str, Any]) -> tuple[dict[str, Any], dict[str, dic
         "landmarks": landmarks_out,
         "hubs": hubs_out,
         "routes": routes_out,
+        "heroColliders": hero_colliders_out,
+        "busStops": bus_stops_out,
+        "stations": stations_out,
     }
     return city_out, filtered_chunks
 
@@ -1457,9 +2247,11 @@ def build_to_disk(raw_path: Path = CACHE_PATH, out_dir: Path = OUT_DIR) -> None:
     blocks_path.write_bytes(blocks_bytes)
 
     total_b = sum(len(ch["buildings"]) for ch in chunks.values())
+    total_sw = sum(len(ch["sidewalks"]) for ch in chunks.values())
     total_w = sum(len(ch["water"]) for ch in chunks.values())
     total_p = sum(len(ch["parks"]) for ch in chunks.values())
     total_props = sum(len(ch["props"]) for ch in chunks.values())
+    total_trees = sum(1 for ch in chunks.values() for p in ch["props"] if p["kind"] == "tree")
     city_mb = len(city_bytes) / (1024 * 1024)
     blocks_mb = len(blocks_bytes) / (1024 * 1024)
     print(
@@ -1471,12 +2263,14 @@ def build_to_disk(raw_path: Path = CACHE_PATH, out_dir: Path = OUT_DIR) -> None:
         f"Stats: {len(city['nodes'])} nodes, {len(city['edges'])} edges, "
         f"{len(city['signals'])} signals, {len(city['monorail'])} monorail pts, "
         f"{len(city['landmarks'])} landmarks, {len(city['cameras'])} cameras, "
-        f"{len(city['hubs'])} hubs, {len(city['routes'])} routes",
+        f"{len(city['hubs'])} hubs, {len(city['routes'])} routes, "
+        f"{len(city['busStops'])} busStops, {len(city['stations'])} stations, "
+        f"{len(city['heroColliders'])} heroColliders",
         flush=True,
     )
     print(
-        f"Chunks: {len(chunks)} chunks, {total_b} buildings, {total_w} water polys, "
-        f"{total_p} park polys, {total_props} props",
+        f"Chunks: {len(chunks)} chunks, {total_b} buildings, {total_sw} sidewalks, "
+        f"{total_w} water polys, {total_p} park polys, {total_props} props ({total_trees} trees)",
         flush=True,
     )
 

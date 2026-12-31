@@ -136,18 +136,19 @@ export function createChunkMaterials(): ChunkMaterials {
         float lumaBaseR = dot(vVertColRoad, vec3(0.299, 0.587, 0.114));
         float isAsphaltR = 1.0 - smoothstep(0.16, 0.36, lumaBaseR);
         if (uHasGroundScans > 0.5 && isAsphaltR > 0.01) {
-          vec2 aspUv = vWorldPosRoad.xz * 0.14;
-          vec2 macroUv = vec2(vWorldPosRoad.x * 0.032 - vWorldPosRoad.z * 0.019, vWorldPosRoad.x * 0.019 + vWorldPosRoad.z * 0.032);
+          // Crisp 0.30 UV tiling eliminates blotchy macro blobs on sunlit KL tarmac.
+          vec2 aspUv = vWorldPosRoad.xz * 0.30;
+          vec2 detailUv = vec2(vWorldPosRoad.x * 0.092 - vWorldPosRoad.z * 0.055, vWorldPosRoad.x * 0.055 + vWorldPosRoad.z * 0.092);
           vec3 aspFine = texture2D(uAsphaltMap, aspUv).rgb;
-          vec3 aspMacro = texture2D(uAsphaltMap, macroUv).rgb;
-          // Preserve vertex-color gutter darkening with neutral charcoal tarmac tone (no sky-blue cast).
-          float gutterMod = clamp(lumaBaseR / 0.048, 0.60, 1.12);
-          vec3 aspRaw = mix(aspFine, aspMacro, 0.28);
+          vec3 aspDetail = texture2D(uAsphaltMap, detailUv).rgb;
+          // Preserve vertex-color gutter shading with neutral warm charcoal tarmac (#46494f, zero blue cast).
+          float gutterMod = clamp(lumaBaseR / 0.052, 0.72, 1.08);
+          vec3 aspRaw = mix(aspFine, aspDetail, 0.22);
           float aspLuma = dot(aspRaw, vec3(0.299, 0.587, 0.114));
-          vec3 aspNeutral = mix(aspRaw, vec3(aspLuma), 0.55);
-          vec3 aspAlbedo = aspNeutral * vec3(0.92, 0.91, 0.89) * gutterMod;
-          // Subtle low-frequency tire-wear lanes add photoreal street variation.
-          float wear = 0.92 + 0.12 * sin(vWorldPosRoad.x * 0.41 + vWorldPosRoad.z * 0.27);
+          vec3 aspNeutral = mix(aspRaw, vec3(aspLuma), 0.72);
+          vec3 aspAlbedo = aspNeutral * vec3(0.42, 0.42, 0.415) * gutterMod;
+          // Subtle lane tire-wear shading adds natural street patina without blotches.
+          float wear = 0.94 + 0.08 * sin(vWorldPosRoad.x * 0.44 + vWorldPosRoad.z * 0.29);
           diffuseColor.rgb = mix(diffuseColor.rgb, aspAlbedo * wear, isAsphaltR);
         }`,
       )
@@ -157,16 +158,20 @@ export function createChunkMaterials(): ChunkMaterials {
         float lumaNR = dot(vVertColRoad, vec3(0.299, 0.587, 0.114));
         float isAsphaltNR = 1.0 - smoothstep(0.16, 0.36, lumaNR);
         if (uHasGroundScans > 0.5 && isAsphaltNR > 0.01) {
-          vec2 aspUvN = vWorldPosRoad.xz * 0.14;
+          vec2 aspUvN = vWorldPosRoad.xz * 0.30;
           vec3 nTap = texture2D(uAsphaltNormalMap, aspUvN).xyz * 2.0 - 1.0;
           float puddleN = sin(vWorldPosRoad.x * 0.13) * cos(vWorldPosRoad.z * 0.11);
-          float wetSmooth = clamp(uWet * (0.72 + 0.35 * puddleN), 0.0, 1.0);
-          float bumpStr = mix(1.05, 0.26, wetSmooth) * isAsphaltNR;
+          float wetSmooth = clamp(uWet * (0.76 + 0.32 * puddleN), 0.0, 1.0);
+          float bumpStr = mix(0.95, 0.12, wetSmooth) * isAsphaltNR;
           // Convert horizontal OpenGL tangent normal (+x east, +y north/-z, +z up) into view space.
           vec3 wn = vec3(nTap.x * bumpStr, max(0.35, nTap.z), -nTap.y * bumpStr);
           if (uRain > 0.05) {
-            float rip = sin(length(fract(vWorldPosRoad.xz * 0.58) - 0.5) * 34.0 - uTime * 9.0);
-            wn.xz += vec2(rip) * 0.06 * uRain * wetSmooth;
+            // Subtle non-repeating multi-scale wind-streaked micro-shimmer on mirror puddles (zero bullseye grids).
+            vec2 wp = vWorldPosRoad.xz;
+            float s1 = sin(wp.x * 2.9 + wp.y * 1.7 + uTime * 5.2) * cos(wp.x * 1.3 - wp.y * 3.1 - uTime * 4.1);
+            float s2 = sin(wp.x * 5.7 - wp.y * 4.3 - uTime * 7.4) * cos(wp.x * 4.1 + wp.y * 5.3 + uTime * 6.0);
+            wn.x += (s1 * 0.6 + s2 * 0.4) * 0.015 * uRain * wetSmooth;
+            wn.z += (s2 * 0.6 - s1 * 0.4) * 0.015 * uRain * wetSmooth;
           }
           vec3 vnRoad = normalize((viewMatrix * vec4(normalize(wn), 0.0)).xyz);
           normal = normalize(mix(normal, vnRoad, isAsphaltNR));
@@ -177,16 +182,17 @@ export function createChunkMaterials(): ChunkMaterials {
         `#include <roughnessmap_fragment>
         float lumaRR = dot(vVertColRoad, vec3(0.299, 0.587, 0.114));
         float isAsphaltRR = 1.0 - smoothstep(0.16, 0.36, lumaRR);
-        float scanRough = uHasGroundScans > 0.5 ? texture2D(uAsphaltRoughMap, vWorldPosRoad.xz * 0.14).r : 0.84;
+        float scanRough = uHasGroundScans > 0.5 ? texture2D(uAsphaltRoughMap, vWorldPosRoad.xz * 0.30).r : 0.84;
         float puddleNoise = sin(vWorldPosRoad.x * 0.13) * cos(vWorldPosRoad.z * 0.11);
-        float wetPatch = clamp(uWet * (0.72 + 0.35 * puddleNoise), 0.0, 1.0);
-        float dryRough = clamp(mix(0.76, 0.96, scanRough), 0.72, 0.96);
-        roughnessFactor = mix(roughnessFactor, mix(dryRough, 0.11, wetPatch), isAsphaltRR);
+        float wetPatch = clamp(uWet * (0.76 + 0.32 * puddleNoise), 0.0, 1.0);
+        float dryRough = clamp(mix(0.74, 0.94, scanRough), 0.72, 0.95);
+        // Wet tarmac drops toward 0.08 roughness for crisp rain reflections under streetlights.
+        roughnessFactor = mix(roughnessFactor, mix(dryRough, 0.08, wetPatch), isAsphaltRR);
         // Damp asphalt darkens realistically while keeping road markings crisp.
-        diffuseColor.rgb *= mix(1.0, 0.68, wetPatch * isAsphaltRR);`,
+        diffuseColor.rgb *= mix(1.0, 0.64, wetPatch * isAsphaltRR);`,
       );
   };
-  roadMat.customProgramCacheKey = () => 'rempit-road-pbr-v3';
+  roadMat.customProgramCacheKey = () => 'rempit-road-pbr-v4';
 
   // Uses 10 custom samplers total (brickPave 3 + pavers 3 + grass 3 + concrete 1) to stay safely within WebGL2 limits.
   const baseMat = new THREE.MeshStandardMaterial({
@@ -262,19 +268,24 @@ export function createChunkMaterials(): ChunkMaterials {
           float isVert = 1.0 - isHoriz;
 
           vec2 brickUv = vWorldPosBase.xz * 0.44;
-          vec2 paverUv = vWorldPosBase.xz * 0.30;
+          vec2 paverUv = vWorldPosBase.xz * 0.36;
           vec2 grassUv = vWorldPosBase.xz * 0.14;
 
-          // Warm KL brick sidewalk blended organically with granite concrete plaza slabs.
+          // Sunlit warm creamy-grey granite flagstones (#c8c2b6) blended with warm KL brick walkways.
           vec3 brickRaw = texture2D(uBrickPaveMap, brickUv).rgb;
-          vec3 brickWarm = brickRaw * vec3(2.90, 1.92, 1.48);
+          vec3 brickWarm = brickRaw * vec3(2.85, 1.96, 1.52);
           vec3 paverRaw = texture2D(uPaversMap, paverUv).rgb;
-          vec3 paverLift = paverRaw * vec3(1.66, 1.60, 1.48);
-          float plazaMix = smoothstep(0.28, 0.72, 0.5 + 0.5 * sin(vWorldPosBase.x * 0.026) * cos(vWorldPosBase.z * 0.024));
-          vec3 walkCol = mix(brickWarm, paverLift, plazaMix * 0.38);
+          vec3 paverLift = paverRaw * vec3(2.85, 2.72, 2.46);
+          // Accentuate warm brick sidewalks around Bukit Bintang, Jalan Alor, and Heritage streets.
+          float bbDist = length(vWorldPosBase.xz - vec2(-40.0, 10.0));
+          float heritageDist = length(vWorldPosBase.xz - vec2(-760.0, 120.0));
+          float brickZone = max(1.0 - smoothstep(140.0, 320.0, bbDist), 1.0 - smoothstep(180.0, 360.0, heritageDist));
+          float waveMix = smoothstep(0.25, 0.75, 0.5 + 0.5 * sin(vWorldPosBase.x * 0.024) * cos(vWorldPosBase.z * 0.022));
+          float brickWeight = clamp(brickZone * 0.52 + waveMix * 0.18, 0.0, 0.68);
+          vec3 walkCol = mix(paverLift, brickWarm, brickWeight);
 
-          // Ground pads around buildings use warm neutral granite slabs instead of flat dark slate.
-          vec3 padCol = paverRaw * vec3(1.28, 1.24, 1.18);
+          // Ground pads around buildings use sunlit warm granite flagstones instead of flat dark slate.
+          vec3 padCol = paverRaw * vec3(2.25, 2.16, 1.98);
 
           // Shift temperate grass scan toward lush equatorial Malaysian emerald while keeping soil contrast.
           vec3 grassRaw = texture2D(uGrassMap, grassUv).rgb;
@@ -282,7 +293,9 @@ export function createChunkMaterials(): ChunkMaterials {
 
           vec2 wallUv = (abs(vWorldNormBase.x) > abs(vWorldNormBase.z) ? vWorldPosBase.zy : vWorldPosBase.xy) * 0.22;
           vec3 concRaw = texture2D(uConcreteMap, wallUv).rgb;
-          vec3 vertCol = vVertColBase * mix(vec3(1.0), concRaw * 1.42, 0.85);
+          // Contact AO near building bases and kerb bottoms grounds vertical transitions cleanly.
+          float baseContactAo = mix(0.66, 1.0, smoothstep(0.06, 0.52, vWorldPosBase.y));
+          vec3 vertCol = vVertColBase * mix(vec3(1.0), concRaw * 1.48, 0.82) * baseContactAo;
 
           diffuseColor.rgb =
             walkCol * isSidewalk +
@@ -302,15 +315,19 @@ export function createChunkMaterials(): ChunkMaterials {
             float lumaBN = dot(vVertColBase, vec3(0.299, 0.587, 0.114));
             float isGrassN = smoothstep(0.02, 0.06, vVertColBase.g - max(vVertColBase.r, vVertColBase.b));
             float isSidewalkN = smoothstep(0.20, 0.34, lumaBN) * (1.0 - isGrassN);
-            float plazaMixN = smoothstep(0.28, 0.72, 0.5 + 0.5 * sin(vWorldPosBase.x * 0.026) * cos(vWorldPosBase.z * 0.024));
+            float bbDistN = length(vWorldPosBase.xz - vec2(-40.0, 10.0));
+            float heritageDistN = length(vWorldPosBase.xz - vec2(-760.0, 120.0));
+            float brickZoneN = max(1.0 - smoothstep(140.0, 320.0, bbDistN), 1.0 - smoothstep(180.0, 360.0, heritageDistN));
+            float waveMixN = smoothstep(0.25, 0.75, 0.5 + 0.5 * sin(vWorldPosBase.x * 0.024) * cos(vWorldPosBase.z * 0.022));
+            float brickWeightN = clamp(brickZoneN * 0.52 + waveMixN * 0.18, 0.0, 0.68);
 
             vec3 nBrick = texture2D(uBrickPaveNormalMap, vWorldPosBase.xz * 0.44).xyz * 2.0 - 1.0;
-            vec3 nPaver = texture2D(uPaversNormalMap, vWorldPosBase.xz * 0.30).xyz * 2.0 - 1.0;
+            vec3 nPaver = texture2D(uPaversNormalMap, vWorldPosBase.xz * 0.36).xyz * 2.0 - 1.0;
             vec3 nGrass = texture2D(uGrassNormalMap, vWorldPosBase.xz * 0.14).xyz * 2.0 - 1.0;
 
-            vec3 nWalk = normalize(mix(nBrick, nPaver, plazaMixN * 0.42));
+            vec3 nWalk = normalize(mix(nPaver, nBrick, brickWeightN));
             vec3 nTapB = mix(mix(nPaver, nWalk, isSidewalkN), nGrass, isGrassN);
-            float nStr = mix(0.85, 1.15, isSidewalkN);
+            float nStr = mix(0.85, 1.12, isSidewalkN);
             vec3 wnB = normalize(vec3(nTapB.x * nStr, max(0.35, nTapB.z), -nTapB.y * nStr));
             vec3 vnB = normalize((viewMatrix * vec4(wnB, 0.0)).xyz);
             normal = normalize(mix(normal, vnB, isHorizN));
@@ -325,15 +342,19 @@ export function createChunkMaterials(): ChunkMaterials {
           float lumaBR = dot(vVertColBase, vec3(0.299, 0.587, 0.114));
           float isGrassR = smoothstep(0.02, 0.06, vVertColBase.g - max(vVertColBase.r, vVertColBase.b));
           float isSidewalkR = smoothstep(0.20, 0.34, lumaBR) * (1.0 - isGrassR);
-          float plazaMixR = smoothstep(0.28, 0.72, 0.5 + 0.5 * sin(vWorldPosBase.x * 0.026) * cos(vWorldPosBase.z * 0.024));
+          float bbDistR = length(vWorldPosBase.xz - vec2(-40.0, 10.0));
+          float heritageDistR = length(vWorldPosBase.xz - vec2(-760.0, 120.0));
+          float brickZoneR = max(1.0 - smoothstep(140.0, 320.0, bbDistR), 1.0 - smoothstep(180.0, 360.0, heritageDistR));
+          float waveMixR = smoothstep(0.25, 0.75, 0.5 + 0.5 * sin(vWorldPosBase.x * 0.024) * cos(vWorldPosBase.z * 0.022));
+          float brickWeightR = clamp(brickZoneR * 0.52 + waveMixR * 0.18, 0.0, 0.68);
 
           float rBrick = texture2D(uBrickPaveRoughMap, vWorldPosBase.xz * 0.44).r;
-          float rPaver = texture2D(uPaversRoughMap, vWorldPosBase.xz * 0.30).r;
+          float rPaver = texture2D(uPaversRoughMap, vWorldPosBase.xz * 0.36).r;
           float rGrass = texture2D(uGrassRoughMap, vWorldPosBase.xz * 0.14).r;
-          float rWalk = mix(rBrick, rPaver, plazaMixR * 0.42);
+          float rWalk = mix(rPaver, rBrick, brickWeightR);
           float rScan = mix(mix(rPaver, rWalk, isSidewalkR), rGrass, isGrassR);
           float dryR = clamp(mix(0.58, 0.96, rScan), 0.55, 0.96);
-          float wetR = mix(dryR, mix(0.24, 0.68, isGrassR), uWet * isHorizR);
+          float wetR = mix(dryR, mix(0.20, 0.68, isGrassR), uWet * isHorizR);
           roughnessFactor = mix(roughnessFactor, wetR, isHorizR);
         }`,
       )
@@ -354,7 +375,7 @@ export function createChunkMaterials(): ChunkMaterials {
         }`,
       );
   };
-  baseMat.customProgramCacheKey = () => 'rempit-base-pbr-v4';
+  baseMat.customProgramCacheKey = () => 'rempit-base-pbr-v5';
 
   // Box-projected brushed concrete for viaduct box-girders, barriers, piers, and painted Malaysian kerbs.
   const concreteMat = new THREE.MeshStandardMaterial({
@@ -725,7 +746,7 @@ function buildMalaysianKerbs(
   const kerbBlackBot: [number, number, number] = [0.025, 0.027, 0.032];
   const gutterCol: [number, number, number] = [0.028, 0.030, 0.036];
 
-  const kerbH = 0.17;
+  const kerbH = 0.15;
   const baseW = 0.28;
   const topW = 0.17;
   const blockLen = 1.5;
@@ -737,6 +758,14 @@ function buildMalaysianKerbs(
     if (edge.cls !== 'secondary' && edge.cls !== 'primary' && edge.cls !== 'trunk') continue;
 
     const halfW = Math.max(2.0, edge.width * 0.5);
+    const totalLen = edge.pts.reduce((accLen, p, idx) => {
+      if (idx === 0) return 0;
+      const prev = edge.pts[idx - 1];
+      return accLen + Math.hypot(p[0] - prev[0], p[2] - prev[2]);
+    }, 0);
+    const saCut = edge.sa ?? 2.5;
+    const sbCut = edge.sb ?? 2.5;
+    let edgeS = 0;
 
     for (let i = 0; i < edge.pts.length - 1; i++) {
       const p0 = edge.pts[i];
@@ -744,6 +773,8 @@ function buildMalaysianKerbs(
       const dx = p1[0] - p0[0];
       const dz = p1[2] - p0[2];
       const segLen = Math.hypot(dx, dz);
+      const segStartS = edgeS;
+      edgeS += segLen;
       if (segLen < 8.0) continue;
 
       const tx = dx / segLen;
@@ -761,12 +792,15 @@ function buildMalaysianKerbs(
           const s0 = k * blockLen;
           const s1 = s0 + blockLen;
           const sm = (s0 + s1) * 0.5;
+          const globalS = segStartS + sm;
+          if (globalS < saCut || globalS > totalLen - sbCut) continue;
+
           const mx = p0[0] + tx * sm + lx * ((innerOff + outerOff) * 0.5);
           const mz = p0[2] + tz * sm + lz * ((innerOff + outerOff) * 0.5);
 
-          // Skip kerb blocks outside hero neighborhood or inside the Bukit Bintang crossing box and zebras.
+          // Skip kerb blocks outside hero neighborhood or inside the Bukit Bintang crossing box.
           const centerDist = Math.hypot(mx, mz);
-          if (centerDist > 125 || (Math.abs(mx) < 16.0 && Math.abs(mz) < 16.0)) continue;
+          if (centerDist > 125 || Math.hypot(mx + 6.0, mz + 10.2) < 15.5) continue;
 
           // Break kerbs cleanly across any intersecting road or slip lane.
           let blocked = false;
@@ -1072,50 +1106,101 @@ function buildBukitNanasHill(city: CityData, mat: THREE.MeshStandardMaterial): T
   return hill;
 }
 
-// Iconic Bukit Bintang crossing yellow junction box and diagonal scramble crosswalk stripes.
+// Iconic Bukit Bintang Crossing yellow box and scramble zebra aligned to the real oblique OSM intersection.
 function buildBukitBintangCrossing(mat: THREE.MeshStandardMaterial): THREE.Mesh {
   const acc = new MeshAccum();
-  const y = 0.064;
-  const white: [number, number, number] = [0.88, 0.85, 0.78];
-  const yellow: [number, number, number] = [0.88, 0.60, 0.06];
+  const y = 0.052;
+  // Crisp weathered off-white (#e6e2d8) and restrained Malaysian junction yellow (#d9a524) in linear RGB.
+  const white: [number, number, number] = [0.81, 0.78, 0.72];
+  const yellow: [number, number, number] = [0.72, 0.42, 0.025];
 
-  const boxHalf = 9.5;
-  const border = 0.35;
-  // Yellow box outline.
-  addFlatLine(acc, -boxHalf, -boxHalf, boxHalf, -boxHalf, border, y, yellow);
-  addFlatLine(acc, boxHalf, -boxHalf, boxHalf, boxHalf, border, y, yellow);
-  addFlatLine(acc, boxHalf, boxHalf, -boxHalf, boxHalf, border, y, yellow);
-  addFlatLine(acc, -boxHalf, boxHalf, -boxHalf, -boxHalf, border, y, yellow);
+  // Real OSM Jalan Bukit Bintang x Jalan Sultan Ismail intersection center and oblique street vectors.
+  const originX = -5.8;
+  const originZ = -10.4;
+  // Local +X follows Jalan Bukit Bintang eastbound; local +Z follows Jalan Sultan Ismail southbound.
+  const bbX = 0.814;
+  const bbZ = -0.581;
+  const siX = 0.294;
+  const siZ = 0.956;
 
-  // Diagonal criss-cross hatches inside the Malaysian junction box.
-  for (let d = -12; d <= 12; d += 4) {
-    const x0 = Math.max(-boxHalf, d - boxHalf);
-    const z0 = Math.max(-boxHalf, -d - boxHalf);
-    const x1 = Math.min(boxHalf, d + boxHalf);
-    const z1 = Math.min(boxHalf, -d + boxHalf);
-    if (Math.hypot(x1 - x0, z1 - z0) > 1.5) {
-      addFlatLine(acc, x0, z0, x1, z1, 0.18, y, yellow);
-      addFlatLine(acc, x0, -z0, x1, -z1, 0.18, y, yellow);
+  const toWorld = (lx: number, lz: number): [number, number] => [
+    originX + lx * bbX + lz * siX,
+    originZ + lx * bbZ + lz * siZ,
+  ];
+
+  const addLocalLine = (
+    lx0: number,
+    lz0: number,
+    lx1: number,
+    lz1: number,
+    width: number,
+    ly: number,
+    col: [number, number, number],
+  ): void => {
+    const [wx0, wz0] = toWorld(lx0, lz0);
+    const [wx1, wz1] = toWorld(lx1, lz1);
+    addFlatLine(acc, wx0, wz0, wx1, wz1, width, ly, col);
+  };
+
+  const boxX = 6.5;
+  const boxZ = 4.8;
+  const border = 0.26;
+  // Restrained oblique yellow box matching both crossing carriageways cleanly inside the asphalt.
+  addLocalLine(-boxX, -boxZ, boxX, -boxZ, border, y, yellow);
+  addLocalLine(boxX, -boxZ, boxX, boxZ, border, y, yellow);
+  addLocalLine(boxX, boxZ, -boxX, boxZ, border, y, yellow);
+  addLocalLine(-boxX, boxZ, -boxX, -boxZ, border, y, yellow);
+
+  // Clean wide-spaced diagonal criss-cross hatches inside the junction box.
+  for (let d = -8; d <= 8; d += 4) {
+    const x0 = Math.max(-boxX, d - boxZ);
+    const z0 = Math.max(-boxZ, x0 - d);
+    const x1 = Math.min(boxX, d + boxZ);
+    const z1 = Math.min(boxZ, x1 - d);
+    if (Math.hypot(x1 - x0, z1 - z0) > 1.8) {
+      addLocalLine(x0, z0, x1, z1, 0.14, y, yellow);
+      addLocalLine(x0, -z0, x1, -z1, 0.14, y, yellow);
     }
   }
 
-  // Four-arm zebra crosswalks around the scramble intersection.
-  const stripeLen = 3.2;
-  const stripeW = 0.42;
-  const armDist = 11.4;
-  for (let i = -7.2; i <= 7.2; i += 1.44) {
-    addFlatLine(acc, i, -armDist, i, -armDist - stripeLen, stripeW, y, white);
-    addFlatLine(acc, i, armDist, i, armDist + stripeLen, stripeW, y, white);
-    addFlatLine(acc, -armDist, i, -armDist - stripeLen, i, stripeW, y, white);
-    addFlatLine(acc, armDist, i, armDist + stripeLen, i, stripeW, y, white);
+  // Four-arm perimeter zebra crosswalks aligned with the real carriageways and clear of kerbs and median.
+  const stripeLen = 2.6;
+  const stripeW = 0.40;
+  const armX = boxX + 0.85;
+  const armZ = boxZ + 0.85;
+  // North and south arms across dual-carriageway Jalan Sultan Ismail (clean gap over central median).
+  for (const offset of [-5.0, -4.0, -3.0, -2.0, 2.0, 3.0, 4.0, 5.0]) {
+    addLocalLine(offset, -armZ, offset, -armZ - stripeLen, stripeW, y + 0.002, white);
+    addLocalLine(offset, armZ, offset, armZ + stripeLen, stripeW, y + 0.002, white);
+  }
+  // East and west arms across Jalan Bukit Bintang.
+  for (const offset of [-3.6, -2.7, -1.8, -0.9, 0.0, 0.9, 1.8, 2.7, 3.6]) {
+    addLocalLine(-armX, offset, -armX - stripeLen, offset, stripeW, y + 0.002, white);
+    addLocalLine(armX, offset, armX + stripeLen, offset, stripeW, y + 0.002, white);
   }
 
-  // Diagonal pedestrian scramble zebra bars.
-  for (let k = -9; k <= 9; k += 2.2) {
-    const cx = k * 0.7;
-    const cz = k * 0.7;
-    addFlatLine(acc, cx - 0.65, cz + 0.65, cx + 0.65, cz - 0.65, 0.36, y + 0.002, white);
-    addFlatLine(acc, cx - 0.65, -cz - 0.65, cx + 0.65, -cz + 0.65, 0.36, y + 0.002, white);
+  // Orthogonal diagonal pedestrian scramble bars in world space (skip center to avoid overlapping X cross).
+  const diagonals: Array<[[number, number], [number, number]]> = [
+    [toWorld(-boxX * 0.78, -boxZ * 0.78), toWorld(boxX * 0.78, boxZ * 0.78)],
+    [toWorld(-boxX * 0.78, boxZ * 0.78), toWorld(boxX * 0.78, -boxZ * 0.78)],
+  ];
+  const barHalf = 0.72;
+  for (const [[ax, az], [bx, bz]] of diagonals) {
+    const dx = bx - ax;
+    const dz = bz - az;
+    const len = Math.hypot(dx, dz);
+    if (len < 2.0) continue;
+    const tx = dx / len;
+    const tz = dz / len;
+    const nx = tz;
+    const nz = -tx;
+    const mid = len * 0.5;
+    for (let s = 0.8; s <= len - 0.8; s += 1.65) {
+      if (Math.abs(s - mid) < 1.1) continue;
+      const cx = ax + tx * s;
+      const cz = az + tz * s;
+      addFlatLine(acc, cx - nx * barHalf, cz - nz * barHalf, cx + nx * barHalf, cz + nz * barHalf, 0.34, y + 0.004, white);
+    }
   }
 
   const geo = acc.toGeometry()!;

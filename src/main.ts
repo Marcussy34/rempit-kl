@@ -29,6 +29,7 @@ import { createMenus } from './ui/menus.ts';
 import { createTouchControls } from './ui/touch.ts';
 import { buildGround } from './world/ground.ts';
 import { loadCity } from './world/load.ts';
+import { createPostPipeline } from './world/post.ts';
 import { createSky } from './world/sky.ts';
 import { attachFullWorld } from './world/stream.ts';
 import { createWorld } from './world/world.ts';
@@ -71,20 +72,20 @@ declare global {
   }
 }
 
-const DEFAULT_HOUR = 16.5;
+const DEFAULT_HOUR = 15.75;
 
 const WEATHER_PRESETS: ReadonlyArray<{ hour: number; rain: number; labelEn: string; labelBm: string }> = [
   { hour: 8.5, rain: 0, labelEn: 'Morning 08:30', labelBm: 'Pagi 08:30' },
-  { hour: 16.5, rain: 0, labelEn: 'Afternoon 16:30', labelBm: 'Petang 16:30' },
+  { hour: 15.75, rain: 0, labelEn: 'Afternoon 15:45', labelBm: 'Petang 15:45' },
   { hour: 18.75, rain: 0, labelEn: 'Golden Dusk 18:45', labelBm: 'Senja Emas 18:45' },
   { hour: 21.5, rain: 0, labelEn: 'Night 21:30', labelBm: 'Malam 21:30' },
   { hour: 21.5, rain: 1.0, labelEn: 'Monsoon Rain', labelBm: 'Hujan Monsun' },
 ];
 
-// Bukit Bintang spawn facing Cube 10, LED billboards, and overhead Monorail.
-const SPAWN_X = -6;
-const SPAWN_Z = -6;
-const SPAWN_HEADING = 0.78;
+// Jalan Bukit Bintang boulevard spawn facing SW toward Bukit Bintang Crossing, Cube 10, and Monorail.
+const SPAWN_X = 68;
+const SPAWN_Z = -68;
+const SPAWN_HEADING = -0.90;
 
 function detectAutoQuality(): QualityTier {
   const narrow = window.innerWidth <= 900;
@@ -215,6 +216,7 @@ async function boot(): Promise<void> {
   renderer.toneMappingExposure = 1.08;
   renderer.shadowMap.enabled = quality.shadows;
   renderer.shadowMap.type = THREE.PCFShadowMap;
+  renderer.info.autoReset = false;
   appEl.appendChild(renderer.domElement);
 
   const uiRoot = document.createElement('div');
@@ -236,7 +238,13 @@ async function boot(): Promise<void> {
   const fullWorld = await attachFullWorld(scene, world, city, quality, ground.materials);
   await fullWorld.stream.ready;
 
-  const playerPos: Vec3 = { x: SPAWN_X, y: 0, z: SPAWN_Z };
+  // Snap spawn onto the Jalan Bukit Bintang carriageway centerline so the rider starts on clean asphalt.
+  const spawnMatch = world.nearestEdge(SPAWN_X, SPAWN_Z, 25, 0);
+  const spawnX = spawnMatch ? spawnMatch.x : SPAWN_X;
+  const spawnZ = spawnMatch ? spawnMatch.z : SPAWN_Z;
+  const spawnHeading = spawnMatch ? Math.atan2(spawnMatch.tx, spawnMatch.tz) : SPAWN_HEADING;
+
+  const playerPos: Vec3 = { x: spawnX, y: 0, z: spawnZ };
   let mode: GameMode = 'title';
   let prevNonOverlayMode: 'title' | 'ride' | 'foot' = query.free ? 'ride' : 'title';
   let weatherIdx = WEATHER_PRESETS.findIndex((p) => p.hour === curHour && p.rain === curRain);
@@ -244,7 +252,7 @@ async function boot(): Promise<void> {
 
   const bike = createBike({ world, events, input, quality, scene });
   bike.setStyle(save.style);
-  bike.place(SPAWN_X, SPAWN_Z, SPAWN_HEADING, 0);
+  bike.place(spawnX, spawnZ, spawnHeading, 0);
 
   const traffic = createTraffic({
     world,
@@ -326,6 +334,21 @@ async function boot(): Promise<void> {
   });
   if (query.view) cam.setMode(query.view);
 
+  const post = createPostPipeline(renderer, scene, cam.camera, quality);
+  let lastDrawCalls = 0;
+  let lastTriangles = 0;
+
+  function renderFrame(): void {
+    renderer.info.reset();
+    post.render();
+    lastDrawCalls = renderer.info.render.calls;
+    lastTriangles = renderer.info.render.triangles;
+  }
+
+  window.addEventListener('pagehide', (ev) => {
+    if (!ev.persisted) post.dispose();
+  });
+
   const jobs = createJobs({
     world,
     events,
@@ -366,7 +389,7 @@ async function boot(): Promise<void> {
   // UI assembly (HUD, Touch Controls, and Overlays).
   function snapCurrentPhoto(): unknown {
     // Render a fresh frame before capture so toDataURL works cleanly without preserveDrawingBuffer.
-    renderer.render(scene, cam.camera);
+    renderFrame();
     let dataUrl: string | undefined;
     try {
       const snapCanvas = document.createElement('canvas');
@@ -717,6 +740,7 @@ async function boot(): Promise<void> {
     cam.camera.aspect = w / h;
     cam.camera.updateProjectionMatrix();
     renderer.setSize(w, h);
+    post.resize(w, h);
   }
   window.addEventListener('resize', onResize);
 
@@ -808,20 +832,23 @@ async function boot(): Promise<void> {
     hornPrev = playing && input.state.horn;
 
     if (mode === 'title') {
-      // Gentle unobstructed twilight drift down Jalan Bukit Bintang framing crossing, Cube 10, and Monorail.
+      // Gentle unobstructed boulevard drift down Jalan Bukit Bintang framing crossing, Cube 10, and Monorail.
+      const sinH = Math.sin(spawnHeading);
+      const cosH = Math.cos(spawnHeading);
       const sway = Math.sin(simTime * 0.22);
+      const lat = Math.cos(simTime * 0.16) * 1.4;
       cam.camera.position.set(
-        -28 + Math.cos(simTime * 0.16) * 2.5,
-        7.8 + sway * 1.1,
-        8 + sway * 3.5,
+        spawnX - sinH * 14 + cosH * lat,
+        6.2 + sway * 0.7,
+        spawnZ - cosH * 14 - sinH * lat,
       );
-      cam.camera.lookAt(34, 13.0, 22);
+      cam.camera.lookAt(spawnX + sinH * 56, 10.5, spawnZ + cosH * 56);
       cam.camera.fov = 58;
       cam.camera.updateProjectionMatrix();
       traffic.update(dt, simTime);
       peds.update(dt, simTime);
-      fullWorld.update(0, 0, dt, simTime);
-      sky.update(dt, { x: 0, y: 0, z: 0 });
+      fullWorld.update(spawnX, spawnZ, dt, simTime);
+      sky.update(dt, { x: spawnX, y: 0, z: spawnZ });
     } else if (playing) {
       if (!foot.active) {
         syncBikeObstacles();
@@ -952,12 +979,12 @@ async function boot(): Promise<void> {
         stepFn?.(i * fixedDt, api);
         step(fixedDt);
       }
-      renderer.render(scene, cam.camera);
+      renderFrame();
     },
     stats() {
       return {
-        drawCalls: renderer.info.render.calls,
-        triangles: renderer.info.render.triangles,
+        drawCalls: lastDrawCalls,
+        triangles: lastTriangles,
         fps: Math.round(lastFps),
         chunkCount: fullWorld.stream.loadedCount,
         cars: traffic.cars.length,
@@ -972,20 +999,20 @@ async function boot(): Promise<void> {
       curHour = clamp(h, 0, 24);
       sky.setHour(curHour);
       step(0.016);
-      renderer.render(scene, cam.camera);
+      renderFrame();
     },
     setRain(r: number) {
       curRain = clamp(r, 0, 1);
       sky.setRain(curRain);
       step(0.016);
-      renderer.render(scene, cam.camera);
+      renderFrame();
     },
     setLang: applyLang,
     setMode,
     setView(v: CameraMode) {
       cam.setMode(v);
       step(0.016);
-      renderer.render(scene, cam.camera);
+      renderFrame();
     },
     startRide() {
       setMode(foot.active ? 'foot' : 'ride');
@@ -1011,7 +1038,7 @@ async function boot(): Promise<void> {
     addHeat(n: number) {
       law.addHeat(n, 'robot');
       step(0.016);
-      renderer.render(scene, cam.camera);
+      renderFrame();
     },
   };
   window.__game = api;
@@ -1021,7 +1048,7 @@ async function boot(): Promise<void> {
   setMode(initialMode);
   touch.setModeVisible(initialMode === 'ride');
   step(0.016);
-  renderer.render(scene, cam.camera);
+  renderFrame();
   if (loadingEl) {
     loadingEl.classList.add('is-done');
     setTimeout(() => loadingEl.remove(), 400);
@@ -1040,7 +1067,8 @@ async function boot(): Promise<void> {
     }
 
     step(dt);
-    renderer.render(scene, cam.camera);
+    // Avoid double-rendering the full city WebGL scene behind the opaque Bengkel 3D turntable modal.
+    if (mode !== 'bengkel') renderFrame();
     requestAnimationFrame(animate);
   }
   requestAnimationFrame(animate);

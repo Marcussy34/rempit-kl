@@ -28,9 +28,12 @@ function computeSunDir(hour: number, target: THREE.Vector3): THREE.Vector3 {
   const h = ((hour % 24) + 24) % 24;
   const t = ((h - 6) / 12) * Math.PI;
   const elev = Math.sin(t);
-  const x = Math.cos(t) * 0.92;
-  const y = elev >= 0 ? Math.max(0.06, elev * 0.92) : -Math.max(0.18, -elev * 0.8);
-  return target.set(x, y, -0.34).normalize();
+  const cosT = Math.cos(t);
+  // Diagonal tropical azimuth aligns 15:45 afternoon sunlight (~40 deg elev) down the Jalan Bukit Bintang corridor.
+  const x = cosT * 0.78;
+  const z = -cosT * 0.58;
+  const y = elev >= 0 ? Math.max(0.06, Math.pow(elev, 0.62) * 0.96) : -Math.max(0.18, -elev * 0.8);
+  return target.set(x, y, z).normalize();
 }
 
 function hourDistance(a: number, b: number): number {
@@ -133,6 +136,7 @@ function createEnvBuilder(renderer: THREE.WebGLRenderer): {
     night: number,
     dusk: number,
     rain: number,
+    wet: number,
   ): THREE.WebGLRenderTarget | null;
   dispose(): void;
 } {
@@ -159,6 +163,7 @@ function createEnvBuilder(renderer: THREE.WebGLRenderer): {
       uNight: { value: 0 },
       uDusk: { value: 0 },
       uRain: { value: 0 },
+      uWet: { value: 0 },
     },
     vertexShader: /* glsl */ `
       varying vec3 vDir;
@@ -174,6 +179,7 @@ function createEnvBuilder(renderer: THREE.WebGLRenderer): {
       uniform float uNight;
       uniform float uDusk;
       uniform float uRain;
+      uniform float uWet;
       varying vec3 vDir;
 
       void main() {
@@ -184,22 +190,27 @@ function createEnvBuilder(renderer: THREE.WebGLRenderer): {
           col = mix(uHorizon, uZenith, pow(h, 0.55));
           // Bright soft upper-sky cloud lift so glass towers and bike chrome read crisp and airy.
           float cloudBand = smoothstep(0.08, 0.45, h) * (1.0 - smoothstep(0.75, 0.98, h));
-          vec3 cloudGlow = mix(vec3(0.95, 0.92, 0.86), vec3(0.22, 0.25, 0.34), uNight);
-          col = mix(col, cloudGlow, cloudBand * mix(0.26, 0.42, uRain) * (1.0 - uNight * 0.65));
+          vec3 cloudGlow = mix(vec3(0.96, 0.93, 0.87), vec3(0.24, 0.25, 0.36), uNight);
+          col = mix(col, cloudGlow, cloudBand * mix(0.28, 0.44, uRain) * (1.0 - uNight * 0.62));
+          // Warm KL city horizon bounce at night so damp asphalt and glass pick up urban light.
+          float cityBand = (1.0 - smoothstep(0.02, 0.38, h));
+          vec3 cityGlow = mix(vec3(0.24, 0.16, 0.14), vec3(0.46, 0.28, 0.20), uWet);
+          col += cityGlow * cityBand * uNight * (0.55 + 0.55 * uWet);
           // Specular sun lobe baked into IBL for crisp golden afternoon reflections.
           vec3 sDir = normalize(vec3(uSunDir.x, max(0.06, uSunDir.y), uSunDir.z));
           float sDot = max(dot(d, sDir), 0.0);
           float vis = (1.0 - uRain * 0.82) * (1.0 - uNight * 0.88);
-          vec3 sunTint = mix(vec3(1.0, 0.90, 0.72), vec3(1.0, 0.46, 0.16), uDusk);
-          col += sunTint * (pow(sDot, 12.0) * 1.15 + pow(sDot, 96.0) * 4.5) * vis;
+          vec3 sunTint = mix(vec3(1.0, 0.91, 0.74), vec3(1.0, 0.46, 0.16), uDusk);
+          col += sunTint * (pow(sDot, 12.0) * 1.2 + pow(sDot, 96.0) * 4.5) * vis;
         } else {
-          // Warm urban asphalt/earth ground bounce in daytime, soft warm KL city glow at night.
+          // Warm urban asphalt/earth ground bounce by day, boosted warm KL street glow on wet nights.
           float g = clamp(-d.y, 0.0, 1.0);
-          vec3 groundDay = vec3(0.20, 0.18, 0.15);
-          vec3 groundNight = vec3(0.08, 0.06, 0.05);
+          vec3 groundDay = vec3(0.24, 0.21, 0.17);
+          vec3 groundNight = mix(vec3(0.14, 0.10, 0.09), vec3(0.28, 0.18, 0.14), uWet);
           vec3 groundBase = mix(groundDay, groundNight, uNight);
-          vec3 bounceHoriz = mix(uHorizon * 0.68, vec3(0.18, 0.12, 0.10), uNight * 0.65);
-          col = mix(bounceHoriz, groundBase, pow(g, 0.6));
+          vec3 nightHoriz = mix(vec3(0.26, 0.17, 0.14), vec3(0.46, 0.28, 0.19), uWet);
+          vec3 bounceHoriz = mix(uHorizon * 0.72, nightHoriz, uNight * 0.78);
+          col = mix(bounceHoriz, groundBase, pow(g, 0.58));
         }
         gl_FragColor = vec4(col, 1.0);
       }
@@ -209,7 +220,7 @@ function createEnvBuilder(renderer: THREE.WebGLRenderer): {
   envScene.add(envSphere);
 
   return {
-    build(zenith, horizon, sunDir, night, dusk, rain) {
+    build(zenith, horizon, sunDir, night, dusk, rain, wet) {
       if (!pmrem) return null;
       envMat.uniforms.uZenith.value.copy(zenith);
       envMat.uniforms.uHorizon.value.copy(horizon);
@@ -217,6 +228,7 @@ function createEnvBuilder(renderer: THREE.WebGLRenderer): {
       envMat.uniforms.uNight.value = night;
       envMat.uniforms.uDusk.value = dusk;
       envMat.uniforms.uRain.value = rain;
+      envMat.uniforms.uWet.value = wet;
       try {
         return pmrem.fromScene(envScene, 0.03);
       } catch {
@@ -238,11 +250,12 @@ export function createSky(
   renderer: THREE.WebGLRenderer,
   quality: QualityConfig,
 ): SkySystem {
-  let hour = 16.5;
+  let hour = 15.75;
   let targetRain = 0;
   let elapsed = 0;
   let lastEnvHour = -999;
   let lastEnvRain = -999;
+  let lastEnvWet = -999;
   let envRT: THREE.WebGLRenderTarget | null = null;
   const lastPlayerPos = { x: 0, y: 0, z: 0 };
 
@@ -259,6 +272,7 @@ export function createSky(
       uTime: G.uTime,
       uNight: G.uNight,
       uRain: G.uRain,
+      uWet: G.uWet,
       uWind: G.uWind,
       uSunDir: G.uSunDir,
       uDusk: { value: computeDuskFactor(hour) },
@@ -277,6 +291,7 @@ export function createSky(
       uniform float uTime;
       uniform float uNight;
       uniform float uRain;
+      uniform float uWet;
       uniform float uWind;
       uniform float uDusk;
       uniform vec3 uSunDir;
@@ -321,27 +336,33 @@ export function createSky(
         vec3 sunDir = normalize(uSunDir);
         float sunDot = max(dot(d, normalize(vec3(sunDir.x, max(0.03, sunDir.y), sunDir.z))), 0.0);
         float glowVis = (1.0 - uRain * 0.85) * (1.0 - uNight * 0.78);
-        vec3 haloCol = mix(vec3(1.0, 0.76, 0.40), vec3(1.0, 0.28, 0.05), uDusk);
+        vec3 haloCol = mix(vec3(1.0, 0.78, 0.44), vec3(1.0, 0.30, 0.08), uDusk);
         col += haloCol * pow(sunDot, 5.0) * glowVis * (0.34 + 0.62 * uDusk);
-        col += vec3(1.0, 0.90, 0.68) * smoothstep(0.9965, 0.9993, sunDot) * glowVis * step(-0.08, sunDir.y) * 1.4;
+        col += vec3(1.0, 0.91, 0.70) * smoothstep(0.9965, 0.9993, sunDot) * glowVis * step(-0.08, sunDir.y) * 1.4;
 
-        // Sunlit fluffy tropical cumulus clouds with directional lit tops and cool bases.
+        // High-contrast sunlit tropical cumulus clouds with warm tops and shadowed bases.
         if (d.y > 0.015) {
           vec2 drift = vec2(uTime * (0.012 + uWind * 0.025), uTime * 0.006);
           vec2 cuv = d.xz / (d.y + 0.20) * 1.45 + drift;
           float c = fbm(cuv);
-          vec2 sunStep = sunDir.xz * 0.075;
-          float cLit = clamp(0.5 + (c - fbm(cuv + sunStep)) * 4.2, 0.0, 1.0);
-          float cloudMask = smoothstep(mix(0.46, 0.28, uRain), mix(0.74, 0.58, uRain), c) * smoothstep(0.015, 0.16, d.y);
+          vec2 sunStep = sunDir.xz * 0.08;
+          float cLit = smoothstep(0.16, 0.86, clamp(0.48 + (c - fbm(cuv + sunStep)) * 5.4, 0.0, 1.0));
+          float cloudMask = smoothstep(mix(0.45, 0.28, uRain), mix(0.72, 0.56, uRain), c) * smoothstep(0.015, 0.16, d.y);
 
-          vec3 dayShadow = vec3(0.48, 0.62, 0.80);
-          vec3 dayLit = vec3(1.02, 0.99, 0.92);
-          vec3 duskLit = vec3(0.98, 0.42, 0.18);
-          vec3 cloudDay = mix(dayShadow, mix(dayLit, duskLit, uDusk * 0.78), mix(0.30, 1.0, cLit));
-          vec3 cloudNight = vec3(0.015, 0.020, 0.052);
-          vec3 cloudStorm = vec3(0.022, 0.028, 0.044);
+          vec3 dayShadow = vec3(0.40, 0.53, 0.70);
+          vec3 duskShadow = vec3(0.30, 0.24, 0.40);
+          vec3 dayLit = vec3(1.03, 0.99, 0.92);
+          vec3 duskLit = vec3(1.04, 0.48, 0.22);
+          vec3 cloudDay = mix(
+            mix(dayShadow, duskShadow, uDusk * 0.75),
+            mix(dayLit, duskLit, uDusk * 0.80),
+            mix(0.22, 1.0, cLit)
+          );
+          float urbanGlow = (1.0 - clamp(d.y * 2.4, 0.0, 1.0)) * (0.55 + 0.45 * uWet);
+          vec3 cloudNight = mix(vec3(0.018, 0.024, 0.056), vec3(0.11, 0.075, 0.095), urbanGlow);
+          vec3 cloudStorm = mix(vec3(0.026, 0.032, 0.048), vec3(0.09, 0.068, 0.078), uNight * urbanGlow);
           vec3 cloudCol = mix(mix(cloudDay, cloudNight, uNight), cloudStorm, uRain * 0.72);
-          col = mix(col, cloudCol, cloudMask * mix(0.84, 0.94, uRain));
+          col = mix(col, cloudCol, cloudMask * mix(0.86, 0.95, uRain));
         }
 
         // Subtle high stars on clear tropical nights.
@@ -365,13 +386,13 @@ export function createSky(
   skyDome.frustumCulled = false;
   scene.add(skyDome);
 
-  const fog = new THREE.FogExp2(0xd8ccb4, 0.00042);
+  const fog = new THREE.FogExp2(0xc6d9ea, quality.tier === 'low' ? 0.00082 : 0.00046);
   scene.fog = fog;
 
-  const hemi = new THREE.HemisphereLight(0xa2cbff, 0x6c5a49, 1.15);
+  const hemi = new THREE.HemisphereLight(0x9ecaff, 0x8c7b68, 1.32);
   scene.add(hemi);
 
-  const sunLight = new THREE.DirectionalLight(0xfff1d6, 2.6);
+  const sunLight = new THREE.DirectionalLight(0xfff1d4, 2.85);
   sunLight.castShadow = quality.shadows;
   sunLight.shadow.mapSize.set(quality.shadowMapSize, quality.shadowMapSize);
   sunLight.shadow.camera.near = 10;
@@ -393,29 +414,40 @@ export function createSky(
 
   // Reusable color temporaries so update() allocates zero objects per frame.
   const cDayZenith = new THREE.Color(0x0c5ed6);
-  const cDayHorizon = new THREE.Color(0x9ac7ef);
+  const cDayHorizon = new THREE.Color(0xa6cde8);
   const cDuskZenith = new THREE.Color(0x28366e);
   const cDuskHorizon = new THREE.Color(0xf08c54);
   const cNightZenith = new THREE.Color(0x0b1328);
   const cNightHorizon = new THREE.Color(0x2d2846);
   const cStormZenith = new THREE.Color(0x181f2e);
   const cStormHorizon = new THREE.Color(0x2c3446);
+  const cFogDay = new THREE.Color(0xc6d9ea);
+  const cFogDusk = new THREE.Color(0x6b5068);
+  const cFogNight = new THREE.Color(0x14192b);
+  const cFogStorm = new THREE.Color(0x283244);
   const cTmpZenith = new THREE.Color();
   const cTmpHorizon = new THREE.Color();
-  const cHemiDaySky = new THREE.Color(0x9bc8ff);
-  const cSunDay = new THREE.Color(0xfff1d6);
+  const cHemiDaySky = new THREE.Color(0x9ecaff);
+  const cHemiDuskSky = new THREE.Color(0xc49eb8);
+  const cHemiNightSky = new THREE.Color(0x3a4d7a);
+  const cHemiStormSky = new THREE.Color(0x4a5568);
+  const cHemiGroundDay = new THREE.Color(0x8c7b68);
+  const cHemiGroundDusk = new THREE.Color(0x6d565c);
+  const cHemiGroundNight = new THREE.Color(0x423540);
+  const cSunDay = new THREE.Color(0xfff1d4);
   const cSunDusk = new THREE.Color(0xff9b52);
   const cMoon = new THREE.Color(0x8aa8e8);
   const sunDir = new THREE.Vector3();
 
-  function refreshEnvironment(night: number, dusk: number, rain: number): void {
+  function refreshEnvironment(night: number, dusk: number, rain: number, wet: number): void {
     const needRebuild =
       envRT === null ||
       hourDistance(hour, lastEnvHour) > 0.35 ||
-      Math.abs(rain - lastEnvRain) > 0.18;
+      Math.abs(rain - lastEnvRain) > 0.18 ||
+      Math.abs(wet - lastEnvWet) > 0.18;
     if (!needRebuild) return;
 
-    const nextRT = envBuilder.build(cTmpZenith, cTmpHorizon, sunDir, night, dusk, rain);
+    const nextRT = envBuilder.build(cTmpZenith, cTmpHorizon, sunDir, night, dusk, rain, wet);
     if (nextRT) {
       if (envRT) envRT.dispose();
       envRT = nextRT;
@@ -423,12 +455,14 @@ export function createSky(
     }
     lastEnvHour = hour;
     lastEnvRain = rain;
+    lastEnvWet = wet;
   }
 
   function applyAtmosphere(playerPos: { x: number; y: number; z: number }): void {
     const night = computeNightFactor(hour);
     const dusk = computeDuskFactor(hour);
     const rain = G.uRain.value;
+    const wet = G.uWet.value;
 
     computeSunDir(hour, sunDir);
     G.uSunDir.value.copy(sunDir);
@@ -450,24 +484,37 @@ export function createSky(
     skyMat.uniforms.uZenith.value.copy(cTmpZenith);
     skyMat.uniforms.uHorizon.value.copy(cTmpHorizon);
 
-    refreshEnvironment(night, dusk, rain);
-    const baseEnv = mixNum(0.95, 0.45, night);
-    const duskEnv = mixNum(baseEnv, 0.75, dusk * 0.65);
-    scene.environmentIntensity = clamp(mixNum(duskEnv, duskEnv * 0.78, rain), 0.42, 1.0);
+    refreshEnvironment(night, dusk, rain, wet);
+    const baseEnv = mixNum(0.98, 0.52, night);
+    const duskEnv = mixNum(baseEnv, 0.78, dusk * 0.65);
+    const stormEnv = mixNum(duskEnv, duskEnv * 0.82, rain);
+    // Keep damp night reflections vivid so wet asphalt and glass catch warm KL light.
+    scene.environmentIntensity = clamp(mixNum(stormEnv, stormEnv + 0.16, night * wet), 0.45, 1.05);
 
-    // Airy tropical aerial perspective at 16:30, thickening realistically in monsoon rain.
-    fog.color.copy(cTmpHorizon).multiplyScalar(mixNum(0.92, 0.56, rain));
-    const baseDensity = quality.tier === 'low' ? 0.00088 : 0.00042;
-    fog.density = baseDensity + night * 0.00028 + rain * 0.0011;
+    // Pale tropical azure haze by day, warm lilac-rose at dusk, deep indigo at night.
+    fog.color
+      .copy(cFogDay)
+      .lerp(cFogNight, night)
+      .lerp(cFogDusk, dusk)
+      .lerp(cFogStorm, rain * 0.65);
+    const baseDensity = quality.tier === 'low' ? 0.00082 : 0.00046;
+    fog.density = baseDensity + night * 0.00024 + rain * 0.00105;
     scene.background = fog.color;
 
-    hemi.color.copy(cTmpZenith).lerp(cHemiDaySky, night > 0.6 ? 0.35 : 0.55);
-    hemi.groundColor.setHex(night > 0.6 ? 0x3b303a : 0x6e5c4a);
-    hemi.intensity = mixNum(mixNum(1.22, 0.82, night), 0.72, rain * 0.45);
+    hemi.color
+      .copy(cHemiDaySky)
+      .lerp(cHemiNightSky, night)
+      .lerp(cHemiDuskSky, dusk * 0.65)
+      .lerp(cHemiStormSky, rain * 0.55);
+    hemi.groundColor
+      .copy(cHemiGroundDay)
+      .lerp(cHemiGroundNight, night)
+      .lerp(cHemiGroundDusk, dusk * 0.45);
+    hemi.intensity = mixNum(mixNum(1.32, 0.86, night), 0.78, rain * 0.45);
 
     if (night < 0.72) {
       sunLight.color.copy(cSunDay).lerp(cSunDusk, dusk);
-      sunLight.intensity = mixNum(2.6, 0.95, night) * (1 - rain * 0.55);
+      sunLight.intensity = mixNum(2.85, 0.95, night) * (1 - rain * 0.55);
     } else {
       sunLight.color.copy(cMoon);
       sunLight.intensity = mixNum(0.95, 0.58, rain * 0.45);
@@ -544,7 +591,7 @@ export function createSky(
     scene.fog = null;
   }
 
-  // Initialize default golden tropical afternoon state (16:30) immediately.
+  // Initialize default warm tropical afternoon state (15:45) immediately.
   applyAtmosphere({ x: 0, y: 0, z: 0 });
 
   return { setHour, setRain, update, dispose };

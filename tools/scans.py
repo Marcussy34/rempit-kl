@@ -30,13 +30,13 @@ OUT_DIR = ROOT / "public" / "scan"
 HI_DIR = OUT_DIR / "hi"
 LO_DIR = OUT_DIR / "lo"
 USER_AGENT = "rempit-kl/1.0"
-MAX_TOTAL_BYTES = 6 * 1024 * 1024
+MAX_TOTAL_BYTES = int(7.5 * 1024 * 1024)
 
 # Exact CC0 Poly Haven asset IDs mapped to local scan names.
 POLYHAVEN_ASSETS: list[tuple[str, str]] = [
-    ("asphalt", "asphalt_02"),
+    ("asphalt", "asphalt_04"),
     ("brick_pave", "brick_pavement_02"),
-    ("pavers", "concrete_pavers_02"),
+    ("pavers", "concrete_tiles_02"),
     ("concrete", "brushed_concrete_03"),
     ("plaster", "clay_plaster"),
     ("brick_wall", "brick_wall_04"),
@@ -310,88 +310,121 @@ def stamp_segment(
 
 
 def gen_rain_leaves(size: int = 512) -> tuple[np.ndarray, np.ndarray]:
-    """Generate a compound tropical rain-tree branch spray with crisp alpha silhouette."""
-    rng = np.random.default_rng(202601)
+    """Generate an airy bipinnate KL rain-tree spray with 35 to 45% open sky gaps."""
+    rng = np.random.default_rng(202604)
     rgb = np.zeros((size, size, 3), dtype=np.float32)
     alpha = np.zeros((size, size), dtype=np.float32)
 
     cx = size * 0.50
-    base_y = size * 0.90
-    twig_col = np.array([76.0, 62.0, 42.0], dtype=np.float32)
-    subtwig_col = np.array([86.0, 82.0, 44.0], dtype=np.float32)
+    base_y = size * 0.92
+    twig_col = np.array([78.0, 64.0, 44.0], dtype=np.float32)
+    subtwig_col = np.array([86.0, 84.0, 44.0], dtype=np.float32)
 
-    # Central woody stem fanning into 7 radiating bipinnate branchlets.
+    # Central woody stem splitting into 11 radiating bipinnate branchlets with open sky bays.
     branches = [
-        (cx, base_y, cx - size * 0.01, size * 0.14, 6.2, 1.8),
-        (cx, size * 0.76, cx - size * 0.31, size * 0.50, 4.4, 1.4),
-        (cx, size * 0.74, cx + size * 0.32, size * 0.48, 4.4, 1.4),
-        (cx - size * 0.01, size * 0.56, cx - size * 0.33, size * 0.25, 3.8, 1.3),
-        (cx + size * 0.01, size * 0.54, cx + size * 0.33, size * 0.24, 3.8, 1.3),
-        (cx - size * 0.01, size * 0.38, cx - size * 0.22, size * 0.12, 3.1, 1.1),
-        (cx + size * 0.01, size * 0.36, cx + size * 0.22, size * 0.12, 3.1, 1.1),
+        (cx, base_y, cx - size * 0.01, size * 0.10, 4.8, 1.4),
+        (cx, size * 0.82, cx - size * 0.38, size * 0.68, 3.3, 1.0),
+        (cx, size * 0.80, cx + size * 0.38, size * 0.66, 3.3, 1.0),
+        (cx - size * 0.01, size * 0.67, cx - size * 0.42, size * 0.45, 3.0, 1.0),
+        (cx + size * 0.01, size * 0.65, cx + size * 0.42, size * 0.44, 3.0, 1.0),
+        (cx - size * 0.01, size * 0.52, cx - size * 0.37, size * 0.24, 2.7, 0.9),
+        (cx + size * 0.01, size * 0.50, cx + size * 0.37, size * 0.22, 2.7, 0.9),
+        (cx - size * 0.01, size * 0.35, cx - size * 0.24, size * 0.11, 2.3, 0.8),
+        (cx + size * 0.01, size * 0.33, cx + size * 0.24, size * 0.11, 2.3, 0.8),
+        (cx - size * 0.16, size * 0.56, cx - size * 0.29, size * 0.34, 1.9, 0.7),
+        (cx + size * 0.16, size * 0.54, cx + size * 0.29, size * 0.33, 1.9, 0.7),
     ]
     for i, (x0, y0, x1, y1, r0, r1) in enumerate(branches):
         stamp_segment(rgb, alpha, x0, y0, x1, y1, r0, r1, twig_col if i == 0 else subtwig_col)
 
-    # Layer deep shaded interior leaflets first, then brighter yellow-green outer tips.
+    # Paint two subtle depth layers of smaller crisp bipinnate leaflets leaving dappled light gaps.
     for layer in range(2):
         for bi, (x0, y0, x1, y1, _, _) in enumerate(branches):
             b_ang = math.atan2(y1 - y0, x1 - x0)
-            pairs = 9 if bi == 0 else 7
+            b_len = math.hypot(x1 - x0, y1 - y0)
+            pairs = 11 if bi == 0 else (8 if b_len > size * 0.28 else 6)
             for p_idx in range(pairs):
                 t = 0.12 + 0.84 * (p_idx / max(1, pairs - 1))
                 bx = x0 + (x1 - x0) * t
                 by = y0 + (y1 - y0) * t
                 for side in (-1, 1):
-                    # Slight jitter so clusters read natural instead of stamped.
+                    # Leave intentional gaps along mid-twigs so sunlit sky peeks through.
+                    if layer == 1 and float(rng.uniform()) < 0.36:
+                        continue
                     jitter = float(rng.uniform(-0.18, 0.18))
-                    ang = b_ang + side * float(rng.uniform(0.68, 1.08)) + jitter
-                    l_len = size * float(rng.uniform(0.115, 0.165)) * (1.0 - 0.28 * abs(t - 0.45))
-                    l_wid = l_len * float(rng.uniform(0.46, 0.58))
-                    off = l_len * (0.42 if layer == 0 else 0.50)
-                    lx = bx + math.cos(ang) * off + float(rng.uniform(-6.0, 6.0))
-                    ly = by + math.sin(ang) * off + float(rng.uniform(-6.0, 6.0))
+                    ang = b_ang + side * float(rng.uniform(0.72, 1.16)) + jitter
+                    taper = 1.0 - 0.26 * abs(t - 0.48)
+                    base_scale = 0.075 if layer == 0 else 0.062
+                    l_len = size * float(rng.uniform(base_scale, base_scale + 0.023)) * taper
+                    l_wid = l_len * float(rng.uniform(0.41, 0.49))
+                    off = l_len * (0.50 if layer == 0 else 0.62) + 1.5
+                    lx = bx + math.cos(ang) * off + float(rng.uniform(-3.0, 3.0))
+                    ly = by + math.sin(ang) * off + float(rng.uniform(-3.0, 3.0))
 
+                    outer_bias = min(1.0, math.hypot(lx - cx, ly - size * 0.48) / (size * 0.40))
                     if layer == 0:
-                        # Deep humid rainforest green interior leaflets.
-                        shade = float(rng.uniform(0.68, 0.92))
-                        base_c = np.array([28.0, 66.0, 20.0], dtype=np.float32) * shade
-                        tip_c = np.array([50.0, 102.0, 28.0], dtype=np.float32) * shade
+                        shade = float(rng.uniform(0.74, 0.95))
+                        base_c = np.array([30.0, 72.0, 22.0], dtype=np.float32) * shade
+                        tip_c = np.array([56.0, 112.0, 30.0], dtype=np.float32) * shade
                     else:
-                        # Sunlit outer canopy yellow-green to emerald variation.
-                        warm = float(rng.uniform(0.0, 1.0))
-                        shade = float(rng.uniform(0.86, 1.15))
-                        base_c = np.array([42.0 + 18.0 * warm, 88.0 + 16.0 * warm, 26.0], dtype=np.float32) * shade
-                        tip_c = np.array([86.0 + 36.0 * warm, 138.0 + 24.0 * warm, 34.0 + 8.0 * warm], dtype=np.float32) * shade
+                        warm = float(rng.uniform(0.20, 0.95)) * (0.45 + 0.55 * outer_bias)
+                        shade = float(rng.uniform(0.88, 1.15)) * (0.88 + 0.18 * outer_bias)
+                        base_c = np.array([44.0 + 18.0 * warm, 90.0 + 18.0 * warm, 26.0], dtype=np.float32) * shade
+                        tip_c = np.array([92.0 + 36.0 * warm, 146.0 + 24.0 * warm, 36.0 + 8.0 * warm], dtype=np.float32) * shade
 
-                    stamp_leaflet(rgb, alpha, lx, ly, l_len, l_wid, ang, base_c, tip_c, curve=float(rng.uniform(-0.12, 0.12)))
+                    stamp_leaflet(
+                        rgb,
+                        alpha,
+                        lx,
+                        ly,
+                        l_len,
+                        l_wid,
+                        ang,
+                        base_c,
+                        tip_c,
+                        curve=float(rng.uniform(-0.11, 0.11)),
+                    )
 
-            # Terminal crown leaflet at branch tip.
-            t_len = size * float(rng.uniform(0.10, 0.13))
-            stamp_leaflet(
-                rgb,
-                alpha,
-                x1 + math.cos(b_ang) * (t_len * 0.35),
-                y1 + math.sin(b_ang) * (t_len * 0.35),
-                t_len,
-                t_len * 0.50,
-                b_ang + float(rng.uniform(-0.12, 0.12)),
-                np.array([54.0, 102.0, 28.0], dtype=np.float32),
-                np.array([112.0, 158.0, 42.0], dtype=np.float32),
-                curve=0.05,
-            )
+            # Crisp terminal pair at each pinna tip on outer layer.
+            if layer == 1:
+                for side in (-1, 1):
+                    t_ang = b_ang + side * 0.34 + float(rng.uniform(-0.08, 0.08))
+                    t_len = size * float(rng.uniform(0.068, 0.086))
+                    stamp_leaflet(
+                        rgb,
+                        alpha,
+                        x1 + math.cos(t_ang) * (t_len * 0.44),
+                        y1 + math.sin(t_ang) * (t_len * 0.44),
+                        t_len,
+                        t_len * 0.45,
+                        t_ang,
+                        np.array([52.0, 102.0, 28.0], dtype=np.float32),
+                        np.array([112.0, 160.0, 42.0], dtype=np.float32),
+                        curve=side * 0.05,
+                    )
 
-    # Scatter a few loose outer accent leaflets to break up any oval contour.
-    for _ in range(28):
-        rad = size * float(rng.uniform(0.18, 0.37))
-        theta = float(rng.uniform(0.0, math.tau))
+    # Light outer accent leaflets break up the crown perimeter while preserving dappled sky holes.
+    for _ in range(22):
+        rad = size * float(rng.uniform(0.24, 0.41))
+        theta = float(rng.uniform(-math.pi * 0.95, -math.pi * 0.05))
         lx = cx + math.cos(theta) * rad
-        ly = size * 0.44 + math.sin(theta) * rad * 0.85
-        l_len = size * float(rng.uniform(0.09, 0.13))
-        warm = float(rng.uniform(0.15, 0.95))
-        base_c = np.array([44.0 + 18.0 * warm, 92.0 + 14.0 * warm, 26.0], dtype=np.float32)
-        tip_c = np.array([96.0 + 30.0 * warm, 148.0 + 20.0 * warm, 38.0], dtype=np.float32)
-        stamp_leaflet(rgb, alpha, lx, ly, l_len, l_len * 0.48, theta + float(rng.uniform(-0.4, 0.4)), base_c, tip_c, curve=0.08)
+        ly = size * 0.54 + math.sin(theta) * rad * 0.92
+        l_len = size * float(rng.uniform(0.058, 0.078))
+        warm = float(rng.uniform(0.25, 0.95))
+        base_c = np.array([44.0 + 18.0 * warm, 92.0 + 16.0 * warm, 26.0], dtype=np.float32)
+        tip_c = np.array([98.0 + 30.0 * warm, 150.0 + 22.0 * warm, 38.0], dtype=np.float32)
+        stamp_leaflet(
+            rgb,
+            alpha,
+            lx,
+            ly,
+            l_len,
+            l_len * 0.45,
+            theta + float(rng.uniform(-0.35, 0.35)),
+            base_c,
+            tip_c,
+            curve=0.06,
+        )
 
     rgb = dilate_rgb_from_alpha(rgb, alpha, passes=16)
     alpha_u8 = np.clip(alpha * 255.0, 0.0, 255.0)
@@ -530,7 +563,8 @@ def main() -> None:
     )
     if total_bytes > MAX_TOTAL_BYTES:
         print(
-            f"WARNING: total size exceeds 6.00 MB budget ({total_bytes / (1024 * 1024):.2f} MB).",
+            f"WARNING: total size exceeds {MAX_TOTAL_BYTES / (1024 * 1024):.2f} MB budget "
+            f"({total_bytes / (1024 * 1024):.2f} MB).",
             file=sys.stderr,
         )
         sys.exit(2)

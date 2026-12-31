@@ -83,7 +83,7 @@ export const QUALITY: Record<QualityTier, QualityConfig> = {
   high: {
     tier: 'high',
     drawDist: 2200,
-    chunkRadius: 5,
+    chunkRadius: 4,
     shadowMapSize: 2048,
     shadows: true,
     trafficCap: 90,

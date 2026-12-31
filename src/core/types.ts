@@ -74,6 +74,8 @@ export interface RoadEdge {
   cls: string;
   name: string;
   elevated: boolean;
+  sa?: number;
+  sb?: number;
 }
 
 export interface EdgeMatch {
@@ -96,6 +98,17 @@ export interface SignalGroup {
   green: number;
   amber: number;
   axes: number[];
+}
+
+export interface ZebraCrossing {
+  nodeId: number;
+  x0: number;
+  z0: number;
+  x1: number;
+  z1: number;
+  axisHeading: number;
+  roadHeading: number;
+  width: number;
 }
 
 export interface CameraTrap {
@@ -152,14 +165,23 @@ export interface CityData {
   landmarks: LandmarkAnchor[];
   hubs: HubSpot[];
   routes: RouteDef[];
+  heroColliders?: Array<{ id: string; pts: Poly2D; h: number }>;
+  busStops?: PropSpot[];
+  stations?: PropSpot[];
 }
 
 export interface BuildingFootprint {
   pts: Poly2D;
   h: number;
+  minH?: number;
   district: DistrictId;
   style: string;
   name?: string;
+  color?: string;
+  material?: string;
+  roofShape?: string;
+  hasShops?: boolean;
+  heroTag?: 'lot10' | 'pavilion' | 'suria_klcc';
 }
 
 export interface RoadSegment {
@@ -171,6 +193,10 @@ export interface RoadSegment {
   oneway: boolean;
   cls: string;
   elevated: boolean;
+  sa?: number;
+  sb?: number;
+  signalA?: boolean;
+  signalB?: boolean;
 }
 
 export interface ParkPoly {
@@ -185,6 +211,7 @@ export interface PropSpot {
   y?: number;
   heading?: number;
   scale?: number;
+  name?: string;
 }
 
 export interface ChunkData {
@@ -337,12 +364,14 @@ export interface SaveState {
 export interface WorldApi {
   city: CityData;
   bounds: Bounds2D;
+  crossings?: readonly ZebraCrossing[];
   groundY(x: number, z: number, curY?: number): number;
   surface(x: number, z: number, y?: number): SurfaceType;
   pushOut(x: number, z: number, y: number, r: number, out: PushHit): boolean;
   nearestEdge(x: number, z: number, maxDist?: number, y?: number): EdgeMatch | null;
   lanePoint(edge: RoadEdge, s: number, lane: number, dir: 1 | -1, out: Vec3): void;
   signalState(nodeId: number, heading: number, time: number): SignalColor;
+  crossingsNear?(x: number, z: number, radius: number): ZebraCrossing[];
   registerChunkColliders(
     key: string,
     buildings: BuildingFootprint[],

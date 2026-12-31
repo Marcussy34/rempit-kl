@@ -9,6 +9,7 @@ import type {
   Vec3,
 } from '../core/types.ts';
 import { t } from './i18n.ts';
+import { createIcon, type IconName } from './icons.ts';
 
 export interface HudCallbacks {
   onCycleCamera(): void;
@@ -61,11 +62,11 @@ const DISTRICT_LABELS: Record<DistrictId, { en: string; bm: string }> = {
 };
 
 const HUB_COLORS: Record<string, string> = {
-  mamak: '#f59f00',
-  bengkel: '#0ca678',
-  sprint: '#ffd43b',
-  tapau: '#ff6b35',
-  landmark: '#228be6',
+  mamak: '#e5a00d',
+  bengkel: '#0b6e4f',
+  sprint: '#eab308',
+  tapau: '#ea580c',
+  landmark: '#3b82f6',
 };
 
 // Minimal busdriver.sg-inspired HUD with cached DOM diffs and a collapsible quick-action drawer.
@@ -91,7 +92,12 @@ export function createHud(
   cashLbl.className = 'rkl-micro-label';
   const cashVal = document.createElement('span');
   cashVal.className = 'rkl-cash';
-  cashVal.textContent = 'RM 250';
+  const cashCur = document.createElement('span');
+  cashCur.className = 'rkl-cash-cur';
+  cashCur.textContent = 'RM';
+  const cashNum = document.createElement('span');
+  cashNum.textContent = '250';
+  cashVal.append(cashCur, cashNum);
   cashWrap.append(cashLbl, cashVal);
 
   const div = document.createElement('div');
@@ -143,7 +149,9 @@ export function createHud(
   const btnCam = document.createElement('button');
   btnCam.type = 'button';
   btnCam.className = 'rkl-tool-btn';
-  btnCam.textContent = 'CAM';
+  const camText = document.createElement('span');
+  camText.textContent = 'CAM';
+  btnCam.append(createIcon('camera', 14), camText);
   btnCam.addEventListener('click', callbacks.onCycleCamera);
 
   const btnMenu = document.createElement('button');
@@ -151,13 +159,9 @@ export function createHud(
   btnMenu.className = 'rkl-tool-btn rkl-menu-btn';
   btnMenu.setAttribute('aria-expanded', 'false');
   btnMenu.setAttribute('aria-controls', 'rkl-menu-drawer');
-  const menuIcon = document.createElement('span');
-  menuIcon.className = 'rkl-menu-icon';
-  menuIcon.setAttribute('aria-hidden', 'true');
-  menuIcon.textContent = '\u2261';
   const menuText = document.createElement('span');
   menuText.textContent = 'MENU';
-  btnMenu.append(menuIcon, menuText);
+  btnMenu.append(createIcon('menu', 14), menuText);
 
   toolbar.append(btnCam, btnMenu);
 
@@ -186,34 +190,54 @@ export function createHud(
   });
 
   const makeDrawerItem = (
+    iconName: IconName,
     onClick: () => void,
     accent = false,
-  ): { btn: HTMLButtonElement; label: HTMLSpanElement; meta: HTMLSpanElement } => {
+  ): {
+    btn: HTMLButtonElement;
+    main: HTMLSpanElement;
+    icon: SVGSVGElement;
+    label: HTMLSpanElement;
+    meta: HTMLSpanElement;
+  } => {
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.setAttribute('role', 'menuitem');
     btn.className = accent ? 'rkl-drawer-item is-accent' : 'rkl-drawer-item';
+    const main = document.createElement('span');
+    main.className = 'rkl-drawer-main';
+    const icon = createIcon(iconName, 15);
     const label = document.createElement('span');
     label.className = 'rkl-drawer-label';
+    main.append(icon, label);
     const meta = document.createElement('span');
     meta.className = 'rkl-drawer-meta';
-    btn.append(label, meta);
+    btn.append(main, meta);
     btn.addEventListener('click', () => {
       closeMenu();
       onClick();
     });
     menuDrawer.appendChild(btn);
-    return { btn, label, meta };
+    return { btn, main, icon, label, meta };
   };
 
-  const itemBengkel = makeDrawerItem(callbacks.onOpenBengkel, true);
-  const itemMap = makeDrawerItem(callbacks.onOpenMap);
-  const itemSky = makeDrawerItem(callbacks.onCycleWeather);
-  const itemRadio = makeDrawerItem(callbacks.onCycleRadio);
-  const itemPhoto = makeDrawerItem(callbacks.onEnterPhoto);
-  const itemLang = makeDrawerItem(callbacks.onToggleLang);
-  const itemMute = makeDrawerItem(callbacks.onToggleMute);
-  const itemSettings = makeDrawerItem(callbacks.onOpenSettings);
+  const addDrawerSep = () => {
+    const sep = document.createElement('div');
+    sep.className = 'rkl-drawer-sep';
+    sep.setAttribute('role', 'separator');
+    menuDrawer.appendChild(sep);
+  };
+
+  const itemBengkel = makeDrawerItem('wrench', callbacks.onOpenBengkel, true);
+  const itemMap = makeDrawerItem('map', callbacks.onOpenMap);
+  const itemPhoto = makeDrawerItem('camera', callbacks.onEnterPhoto);
+  addDrawerSep();
+  const itemSky = makeDrawerItem('sun', callbacks.onCycleWeather);
+  const itemRadio = makeDrawerItem('radio', callbacks.onCycleRadio);
+  addDrawerSep();
+  const itemLang = makeDrawerItem('globe', callbacks.onToggleLang);
+  const itemMute = makeDrawerItem('volume', callbacks.onToggleMute);
+  const itemSettings = makeDrawerItem('settings', callbacks.onOpenSettings);
 
   // Close drawer cleanly on outside click/tap.
   const onDocPointerDown = (ev: PointerEvent) => {
@@ -430,7 +454,7 @@ export function createHud(
   function applyStaticLabels(): void {
     cashLbl.textContent = t('hud.walletLabel', lang);
     heatLbl.textContent = t('hud.heatLabel', lang);
-    btnCam.textContent = lang === 'en' ? 'CAM' : 'KAM';
+    camText.textContent = lang === 'en' ? 'CAM' : 'KAM';
     menuText.textContent = lang === 'en' ? 'MENU' : 'MENU';
 
     itemBengkel.label.textContent = 'Bengkel';
@@ -542,10 +566,10 @@ export function createHud(
       miniCtx.stroke();
     }
 
-    // KL Monorail dashed teal line.
+    // KL Monorail dashed highway-emerald line.
     if (city.monorail.length >= 2) {
       miniCtx.save();
-      miniCtx.strokeStyle = '#0c8566';
+      miniCtx.strokeStyle = '#0b6e4f';
       miniCtx.lineWidth = 3;
       miniCtx.setLineDash([7, 6]);
       miniCtx.beginPath();
@@ -613,8 +637,8 @@ export function createHud(
     miniCtx.save();
     miniCtx.translate(cx, cy);
     miniCtx.rotate(angle + Math.PI * 0.5);
-    miniCtx.fillStyle = '#0f8f6e';
-    miniCtx.strokeStyle = '#0c1f19';
+    miniCtx.fillStyle = '#0b6e4f';
+    miniCtx.strokeStyle = '#0a0b0d';
     miniCtx.lineWidth = 2.5;
     miniCtx.beginPath();
     miniCtx.moveTo(0, -13);
@@ -693,7 +717,7 @@ export function createHud(
       const cashInt = Math.round(state.cash);
       if (cashInt !== lastCash) {
         lastCash = cashInt;
-        cashVal.textContent = `RM ${cashInt}`;
+        cashNum.textContent = String(cashInt);
       }
 
       if (state.heat !== lastHeat) {
@@ -747,6 +771,9 @@ export function createHud(
       }
       if (state.muted !== lastMuted) {
         lastMuted = state.muted;
+        const nextIcon = createIcon(state.muted ? 'volumeOff' : 'volume', 15);
+        itemMute.icon.replaceWith(nextIcon);
+        itemMute.icon = nextIcon;
         itemMute.label.textContent = state.muted
           ? lang === 'en'
             ? 'Unmute Audio'
@@ -809,7 +836,20 @@ export function createHud(
 
       if (state.nearestPrompt !== lastPrompt) {
         lastPrompt = state.nearestPrompt;
-        promptEl.textContent = state.nearestPrompt;
+        promptEl.replaceChildren();
+        if (state.nearestPrompt) {
+          const match = /^\[([^\]]+)\]\s*(.+)$/.exec(state.nearestPrompt);
+          if (match) {
+            const kbd = document.createElement('span');
+            kbd.className = 'rkl-kbd';
+            kbd.textContent = match[1];
+            const txt = document.createElement('span');
+            txt.textContent = match[2];
+            promptEl.append(kbd, txt);
+          } else {
+            promptEl.textContent = state.nearestPrompt;
+          }
+        }
         promptEl.classList.toggle('is-hidden', !state.nearestPrompt);
       }
 

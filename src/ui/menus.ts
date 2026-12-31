@@ -14,6 +14,7 @@ import type {
 import { PHOTO_HUNT_IDS } from '../game/jobs.ts';
 import { SAFE_PHOTO_DATA_URL_RE, persistSave } from '../game/save.ts';
 import { t } from './i18n.ts';
+import { createIcon, type IconName } from './icons.ts';
 
 export interface MenuCallbacks {
   onStartRide(): void;
@@ -117,12 +118,18 @@ const FAST_TRAVEL_IDS = [
   'saloma_link',
 ] as const;
 
+// Curated drivable vistas where landmark center snapping would sit too close or face away.
+const FAST_TRAVEL_OVERRIDES: Readonly<Record<string, { x: number; z: number; heading: number }>> = {
+  // Jalan Yap Kwan Seng NW corridor (0 deg obstruction, dead-on broadside SE vista toward Suria KLCC, both Twin Towers, and Menara Maxis).
+  petronas: { x: -73.7, z: -1475.9, heading: Math.atan2(33.3 - -73.7, -1249.5 - -1475.9) },
+};
+
 const HUB_COLORS: Record<string, string> = {
-  mamak: '#ffb703',
-  bengkel: '#00d2be',
-  sprint: '#ffee58',
-  tapau: '#ff7f50',
-  landmark: '#74c0fc',
+  mamak: '#e5a00d',
+  bengkel: '#0b6e4f',
+  sprint: '#eab308',
+  tapau: '#ea580c',
+  landmark: '#3b82f6',
 };
 
 // Renders Title, 3D Bengkel Turntable, Interactive KL Map, Photo Album, and Settings overlays.
@@ -137,7 +144,7 @@ export function createMenus(
   let lang: Lang = save.lang;
   let activeMode: GameMode = 'title';
   let settingsOpen = false;
-  let curHour = 16.5;
+  let curHour = 15.75;
   let curRain = 0;
   let curMuted = false;
   let curQuality: QualityTier = quality.tier;
@@ -156,12 +163,10 @@ export function createMenus(
   titleTopRow.className = 'rkl-title-top-row';
   const titleKicker = document.createElement('span');
   titleKicker.className = 'rkl-title-kicker';
-  titleKicker.textContent = 'KUALA LUMPUR';
+  titleKicker.textContent = 'KUALA LUMPUR · BUKIT BINTANG';
   const titleLangBtn = document.createElement('button');
   titleLangBtn.type = 'button';
-  titleLangBtn.className = 'rkl-btn rkl-btn-teal';
-  titleLangBtn.style.padding = '4px 10px';
-  titleLangBtn.style.fontSize = '11px';
+  titleLangBtn.className = 'rkl-btn rkl-btn-ghost rkl-lang-chip';
   titleLangBtn.addEventListener('click', () => {
     callbacks.onUnlockAudio();
     callbacks.onSetLang(lang === 'en' ? 'bm' : 'en');
@@ -170,7 +175,13 @@ export function createMenus(
 
   const titleLogo = document.createElement('h1');
   titleLogo.className = 'rkl-title-logo';
-  titleLogo.textContent = 'REMPIT KL';
+  const logoWord = document.createElement('span');
+  logoWord.className = 'rkl-mark-word';
+  logoWord.textContent = 'REMPIT';
+  const logoBadge = document.createElement('span');
+  logoBadge.className = 'rkl-mark-badge';
+  logoBadge.textContent = 'KL';
+  titleLogo.append(logoWord, logoBadge);
 
   const titleSub = document.createElement('p');
   titleSub.className = 'rkl-title-sub';
@@ -178,25 +189,32 @@ export function createMenus(
   const titleActions = document.createElement('div');
   titleActions.className = 'rkl-title-actions';
 
-  const makeTitleBtn = (cls: string, fn: () => void): HTMLButtonElement => {
+  const makeTitleBtn = (
+    cls: string,
+    fn: () => void,
+    icon?: IconName,
+  ): { btn: HTMLButtonElement; label: HTMLSpanElement } => {
     const b = document.createElement('button');
     b.type = 'button';
     b.className = cls;
+    if (icon) b.appendChild(createIcon(icon, 14));
+    const label = document.createElement('span');
+    b.appendChild(label);
     b.addEventListener('click', () => {
       callbacks.onUnlockAudio();
       fn();
     });
     titleActions.appendChild(b);
-    return b;
+    return { btn: b, label };
   };
 
   const tPlayBtn = makeTitleBtn('rkl-btn rkl-btn-primary', callbacks.onStartRide);
-  const tSprintBtn = makeTitleBtn('rkl-btn', callbacks.onStartSprint);
-  const tTapauBtn = makeTitleBtn('rkl-btn', callbacks.onStartTapau);
-  const tBengkelBtn = makeTitleBtn('rkl-btn rkl-btn-teal', callbacks.onOpenBengkel);
-  const tMapBtn = makeTitleBtn('rkl-btn', callbacks.onOpenMap);
-  const tAlbumBtn = makeTitleBtn('rkl-btn', callbacks.onOpenAlbum);
-  const tSettingsBtn = makeTitleBtn('rkl-btn', callbacks.onOpenSettings);
+  const tSprintBtn = makeTitleBtn('rkl-btn', callbacks.onStartSprint, 'flag');
+  const tTapauBtn = makeTitleBtn('rkl-btn', callbacks.onStartTapau, 'bag');
+  const tBengkelBtn = makeTitleBtn('rkl-btn rkl-btn-teal', callbacks.onOpenBengkel, 'wrench');
+  const tMapBtn = makeTitleBtn('rkl-btn', callbacks.onOpenMap, 'map');
+  const tAlbumBtn = makeTitleBtn('rkl-btn', callbacks.onOpenAlbum, 'gallery');
+  const tSettingsBtn = makeTitleBtn('rkl-btn', callbacks.onOpenSettings, 'settings');
 
   const titleHint = document.createElement('div');
   titleHint.className = 'rkl-title-hint';
@@ -211,6 +229,7 @@ export function createMenus(
     subEl: HTMLDivElement;
     body: HTMLDivElement;
     closeBtn: HTMLButtonElement;
+    closeLabel: HTMLSpanElement;
   } {
     const backdrop = document.createElement('div');
     backdrop.className = 'rkl-overlay is-hidden';
@@ -227,13 +246,15 @@ export function createMenus(
     left.append(titleEl, subEl);
     const closeBtn = document.createElement('button');
     closeBtn.type = 'button';
-    closeBtn.className = 'rkl-btn';
+    closeBtn.className = 'rkl-btn rkl-btn-ghost';
+    const closeLabel = document.createElement('span');
+    closeBtn.append(createIcon('close', 14), closeLabel);
     head.append(left, closeBtn);
     const body = document.createElement('div');
     body.className = 'rkl-modal-body';
     modal.append(head, body);
     backdrop.appendChild(modal);
-    return { backdrop, titleEl, subEl, body, closeBtn };
+    return { backdrop, titleEl, subEl, body, closeBtn, closeLabel };
   }
 
   // Bengkel 3D turntable overlay.
@@ -251,13 +272,17 @@ export function createMenus(
   const bSide = document.createElement('div');
   bSide.className = 'rkl-bengkel-side';
   const bCashRow = document.createElement('div');
-  bCashRow.style.display = 'flex';
-  bCashRow.style.justifyContent = 'space-between';
-  bCashRow.style.alignItems = 'center';
+  bCashRow.className = 'rkl-bengkel-wallet';
   const bCashLbl = document.createElement('span');
   bCashLbl.className = 'rkl-micro-label';
   const bCashVal = document.createElement('span');
   bCashVal.className = 'rkl-cash';
+  const bCashCur = document.createElement('span');
+  bCashCur.className = 'rkl-cash-cur';
+  bCashCur.textContent = 'RM';
+  const bCashNum = document.createElement('span');
+  bCashNum.textContent = '250';
+  bCashVal.append(bCashCur, bCashNum);
   bCashRow.append(bCashLbl, bCashVal);
 
   const bTabs = document.createElement('div');
@@ -386,36 +411,36 @@ export function createMenus(
     previewScene = new THREE.Scene();
     previewCamera = new THREE.PerspectiveCamera(42, w / h, 0.1, 30);
 
-    // Warm workshop key + cool cyan rim + glowing plinth ring.
-    const hemi = new THREE.HemisphereLight(0xbbe4ff, 0x2b2433, 1.35);
-    const key = new THREE.DirectionalLight(0xffe1b0, 2.3);
-    key.position.set(3.5, 5.2, 4.2);
-    const rim = new THREE.DirectionalLight(0x00e5d0, 1.45);
-    rim.position.set(-4.0, 2.8, -3.5);
+    // Neutral architectural studio softbox key + brushed silver rim + dark anodized graphite plinth.
+    const hemi = new THREE.HemisphereLight(0xf4f6f9, 0x1e2024, 1.3);
+    const key = new THREE.DirectionalLight(0xfff2dc, 2.45);
+    key.position.set(3.5, 5.4, 4.0);
+    const rim = new THREE.DirectionalLight(0xcad4e0, 1.15);
+    rim.position.set(-4.0, 3.0, -3.5);
     previewScene.add(hemi, key, rim);
 
     previewPlinth = new THREE.Group();
-    const deckGeo = new THREE.CylinderGeometry(1.75, 1.92, 0.18, 40);
+    const deckGeo = new THREE.CylinderGeometry(1.75, 1.9, 0.16, 48);
     const deckMat = new THREE.MeshStandardMaterial({
-      color: 0x161d2b,
-      roughness: 0.32,
-      metalness: 0.65,
+      color: 0x1b1e23,
+      roughness: 0.44,
+      metalness: 0.52,
     });
     const deck = new THREE.Mesh(deckGeo, deckMat);
-    deck.position.y = -0.09;
+    deck.position.y = -0.08;
 
-    const ringGeo = new THREE.TorusGeometry(1.74, 0.035, 12, 64);
+    const ringGeo = new THREE.TorusGeometry(1.74, 0.015, 12, 72);
     ringGeo.rotateX(Math.PI * 0.5);
-    const ringMat = new THREE.MeshBasicMaterial({ color: 0x00d2be });
+    const ringMat = new THREE.MeshBasicMaterial({ color: 0xd99b26 });
     const ring = new THREE.Mesh(ringGeo, ringMat);
-    ring.position.y = 0.01;
+    ring.position.y = 0.008;
 
-    const floorGlowGeo = new THREE.CircleGeometry(2.6, 32);
+    const floorGlowGeo = new THREE.CircleGeometry(2.5, 36);
     floorGlowGeo.rotateX(-Math.PI * 0.5);
     const floorGlowMat = new THREE.MeshBasicMaterial({
-      color: 0xffb703,
+      color: 0x000000,
       transparent: true,
-      opacity: 0.08,
+      opacity: 0.28,
     });
     const floorGlow = new THREE.Mesh(floorGlowGeo, floorGlowMat);
     floorGlow.position.y = -0.175;
@@ -513,7 +538,7 @@ export function createMenus(
   bTurntableBox.addEventListener('lostpointercapture', stopDrag);
 
   function renderBengkelParts(): void {
-    bCashVal.textContent = `RM ${Math.round(save.cash)}`;
+    bCashNum.textContent = String(Math.round(save.cash));
     bMsg.textContent = '';
     for (const k of ['paint', 'rim', 'sticker', 'exhaust'] as const) {
       bTabBtns[k].classList.toggle('is-active', k === bActiveTab);
@@ -589,9 +614,11 @@ export function createMenus(
 
       const act = document.createElement('button');
       act.type = 'button';
-      act.className = equipped ? 'rkl-btn' : owned ? 'rkl-btn rkl-btn-teal' : 'rkl-btn rkl-btn-primary';
-      act.style.padding = '6px 8px';
-      act.style.fontSize = '11px';
+      act.className = equipped
+        ? 'rkl-btn rkl-btn-ghost rkl-part-action'
+        : owned
+          ? 'rkl-btn rkl-btn-teal rkl-part-action'
+          : 'rkl-btn rkl-part-action';
       act.textContent = equipped
         ? t('bengkel.equipped', lang)
         : owned
@@ -809,8 +836,8 @@ export function createMenus(
       [HUB_COLORS.bengkel, t('map.legendBengkel', lang)],
       [HUB_COLORS.sprint, t('map.legendSprint', lang)],
       [HUB_COLORS.tapau, t('map.legendTapau', lang)],
-      ['#ff4757', t('map.legendCamera', lang)],
-      ['#74c0fc', t('map.legendLandmark', lang)],
+      ['#dc3545', t('map.legendCamera', lang)],
+      ['#3b82f6', t('map.legendLandmark', lang)],
     ];
     for (const [color, text] of entries) {
       const row = document.createElement('div');
@@ -836,7 +863,7 @@ export function createMenus(
       btn.style.fontSize = '12px';
       btn.textContent = lang === 'bm' && lm.nameBm ? lm.nameBm : lm.name;
       btn.addEventListener('click', () => {
-        const dest = snapFastTravel(lm.x, lm.z);
+        const dest = FAST_TRAVEL_OVERRIDES[lm.id] ?? snapFastTravel(lm.x, lm.z);
         callbacks.onFastTravel(dest.x, dest.z, dest.heading, lm.name);
       });
       travelList.appendChild(btn);
@@ -851,20 +878,20 @@ export function createMenus(
     const cy = h * 0.5;
 
     mapCtx.clearRect(0, 0, w, h);
-    mapCtx.fillStyle = '#09101d';
+    mapCtx.fillStyle = '#101216';
     mapCtx.fillRect(0, 0, w, h);
 
     const toSX = (wx: number) => cx + (wx - mapCenterX) * mapScale;
     const toSY = (wz: number) => cy + (wz - mapCenterZ) * mapScale;
 
-    // Road network edges.
+    // Road network edges in calm neutral obsidian cartography.
     for (const edge of city.edges) {
       if (edge.pts.length < 2) continue;
       mapCtx.strokeStyle = edge.elevated
-        ? 'rgba(0, 210, 190, 0.72)'
+        ? 'rgba(16, 185, 129, 0.68)'
         : edge.cls === 'trunk' || edge.cls === 'primary'
-          ? 'rgba(255, 209, 102, 0.52)'
-          : 'rgba(176, 194, 224, 0.28)';
+          ? 'rgba(229, 160, 13, 0.56)'
+          : 'rgba(205, 210, 220, 0.24)';
       mapCtx.lineWidth = edge.elevated ? 2.6 : edge.width >= 10 ? 2.0 : 1.0;
       mapCtx.beginPath();
       for (let i = 0; i < edge.pts.length; i++) {
@@ -879,7 +906,7 @@ export function createMenus(
     // KL Monorail spine.
     if (city.monorail.length >= 2) {
       mapCtx.save();
-      mapCtx.strokeStyle = '#0ca678';
+      mapCtx.strokeStyle = '#0b6e4f';
       mapCtx.lineWidth = 3.2;
       mapCtx.setLineDash([8, 6]);
       mapCtx.beginPath();
@@ -894,7 +921,7 @@ export function createMenus(
     }
 
     // AES cameras.
-    mapCtx.fillStyle = '#ff4757';
+    mapCtx.fillStyle = '#dc3545';
     for (const cam of city.cameras) {
       const sx = toSX(cam.x);
       const sy = toSY(cam.z);
@@ -907,33 +934,33 @@ export function createMenus(
     for (const hub of city.hubs) {
       const sx = toSX(hub.x);
       const sy = toSY(hub.z);
-      mapCtx.fillStyle = HUB_COLORS[hub.kind] ?? '#74c0fc';
+      mapCtx.fillStyle = HUB_COLORS[hub.kind] ?? '#3b82f6';
       mapCtx.beginPath();
       mapCtx.arc(sx, sy, 5, 0, Math.PI * 2);
       mapCtx.fill();
     }
 
-    // Landmarks + crisp labels.
-    mapCtx.font = 'bold 14px system-ui, sans-serif';
+    // Landmarks + crisp labels in brand sans font.
+    mapCtx.font = '600 13px "Plus Jakarta Sans", -apple-system, sans-serif';
     mapCtx.textAlign = 'center';
     for (const lm of city.landmarks) {
       const sx = toSX(lm.x);
       const sy = toSY(lm.z);
-      mapCtx.fillStyle = '#74c0fc';
+      mapCtx.fillStyle = '#3b82f6';
       mapCtx.beginPath();
       mapCtx.arc(sx, sy, 5.5, 0, Math.PI * 2);
       mapCtx.fill();
-      mapCtx.strokeStyle = '#09101d';
-      mapCtx.lineWidth = 3;
+      mapCtx.strokeStyle = '#101216';
+      mapCtx.lineWidth = 3.5;
       const lbl = lang === 'bm' && lm.nameBm ? lm.nameBm : lm.name;
       mapCtx.strokeText(lbl, sx, sy - 10);
-      mapCtx.fillStyle = '#f8f9fa';
+      mapCtx.fillStyle = '#f4f3ef';
       mapCtx.fillText(lbl, sx, sy - 10);
     }
 
     // Job waypoint.
     if (jobTarget) {
-      mapCtx.strokeStyle = '#ffee58';
+      mapCtx.strokeStyle = '#e5a00d';
       mapCtx.lineWidth = 3;
       mapCtx.beginPath();
       mapCtx.arc(toSX(jobTarget.x), toSY(jobTarget.z), 12, 0, Math.PI * 2);
@@ -947,8 +974,8 @@ export function createMenus(
     mapCtx.save();
     mapCtx.translate(px, py);
     mapCtx.rotate(ang + Math.PI * 0.5);
-    mapCtx.fillStyle = '#ffb703';
-    mapCtx.strokeStyle = '#09101d';
+    mapCtx.fillStyle = '#e5a00d';
+    mapCtx.strokeStyle = '#101216';
     mapCtx.lineWidth = 2.5;
     mapCtx.beginPath();
     mapCtx.moveTo(0, -12);
@@ -1026,7 +1053,7 @@ export function createMenus(
 
   function renderSettings(): void {
     settingsModal.titleEl.textContent = t('settings.title', lang);
-    settingsModal.closeBtn.textContent = t('settings.close', lang);
+    settingsModal.closeLabel.textContent = t('settings.close', lang);
     settingsGrid.innerHTML = '';
 
     const makeBlock = (label: string): { el: HTMLDivElement; row: HTMLDivElement } => {
@@ -1079,8 +1106,8 @@ export function createMenus(
       callbacks.onSetHour(6.5);
     });
     makeOpt(timeBlk.row, t('settings.timeNoon', lang), curHour >= 10 && curHour < 17.5, () => {
-      curHour = 16.5;
-      callbacks.onSetHour(16.5);
+      curHour = 15.75;
+      callbacks.onSetHour(15.75);
     });
     makeOpt(timeBlk.row, t('settings.timeDusk', lang), curHour >= 17.5 && curHour < 20.5, () => {
       curHour = 18.75;
@@ -1144,18 +1171,18 @@ export function createMenus(
   function applyLabels(): void {
     titleLangBtn.textContent = lang === 'en' ? 'BM' : 'EN';
     titleSub.textContent = `${t('title.tagline', lang)}. ${t('title.subtitle', lang)}`;
-    tPlayBtn.textContent = t('title.play', lang);
-    tSprintBtn.textContent = t('jobs.sprintTitle', lang);
-    tTapauBtn.textContent = t('jobs.tapauTitle', lang);
-    tBengkelBtn.textContent = t('bengkel.title', lang);
-    tMapBtn.textContent = t('map.title', lang);
-    tAlbumBtn.textContent = t('album.title', lang);
-    tSettingsBtn.textContent = t('settings.title', lang);
+    tPlayBtn.label.textContent = t('title.play', lang);
+    tSprintBtn.label.textContent = t('jobs.sprintTitle', lang);
+    tTapauBtn.label.textContent = t('jobs.tapauTitle', lang);
+    tBengkelBtn.label.textContent = t('bengkel.title', lang);
+    tMapBtn.label.textContent = t('map.title', lang);
+    tAlbumBtn.label.textContent = t('album.title', lang);
+    tSettingsBtn.label.textContent = t('settings.title', lang);
     titleHint.textContent = t('title.controlsHint', lang);
 
     bengkel.titleEl.textContent = t('bengkel.title', lang);
     bengkel.subEl.textContent = t('bengkel.subtitle', lang);
-    bengkel.closeBtn.textContent = t('bengkel.close', lang);
+    bengkel.closeLabel.textContent = t('bengkel.close', lang);
     bHint.textContent = t('bengkel.previewHint', lang);
     bCashLbl.textContent = t('hud.walletLabel', lang);
     bTabBtns.paint.textContent = t('bengkel.tabPaint', lang);
@@ -1164,10 +1191,10 @@ export function createMenus(
     bTabBtns.exhaust.textContent = t('bengkel.tabExhaust', lang);
 
     mapModal.titleEl.textContent = t('map.title', lang);
-    mapModal.closeBtn.textContent = t('map.close', lang);
+    mapModal.closeLabel.textContent = t('map.close', lang);
 
     albumModal.titleEl.textContent = t('album.title', lang);
-    albumModal.closeBtn.textContent = t('album.close', lang);
+    albumModal.closeLabel.textContent = t('album.close', lang);
 
     if (activeMode === 'bengkel') renderBengkelParts();
     if (activeMode === 'map') {
